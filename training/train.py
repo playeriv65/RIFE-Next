@@ -161,8 +161,8 @@ if __name__ == "__main__":
     args.local_rank = int(os.environ['LOCAL_RANK'])
     args.world_size = int(os.environ['WORLD_SIZE'])
     os.makedirs(args.log_dir, exist_ok=True)
-    torch.distributed.init_process_group(backend="nccl", world_size=args.world_size)
     torch.cuda.set_device(args.local_rank)
+    torch.distributed.init_process_group(backend="nccl", world_size=args.world_size, device_id=torch.device("cuda", args.local_rank))
     seed = 1234
     random.seed(seed)
     np.random.seed(seed)
@@ -171,4 +171,5 @@ if __name__ == "__main__":
     torch.backends.cudnn.benchmark = True
     model = Model(args.local_rank)
     train(model, args.local_rank)
+    dist.destroy_process_group()
         
