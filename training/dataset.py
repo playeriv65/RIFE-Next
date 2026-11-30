@@ -18,10 +18,11 @@ class VimeoDataset(Dataset):
         self.image_root = os.path.join(self.data_root, 'sequences')
         train_fn = os.path.join(self.data_root, 'tri_trainlist.txt')
         test_fn = os.path.join(self.data_root, 'tri_testlist.txt')
+        # The official tri_testlist.txt ends with an empty line; drop blank entries.
         with open(train_fn, 'r') as f:
-            self.trainlist = f.read().splitlines()
+            self.trainlist = [s for s in f.read().splitlines() if s.strip()]
         with open(test_fn, 'r') as f:
-            self.testlist = f.read().splitlines()   
+            self.testlist = [s for s in f.read().splitlines() if s.strip()]
         self.load_data()
 
     def __len__(self):
