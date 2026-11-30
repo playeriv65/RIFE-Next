@@ -7,6 +7,7 @@ import torch.distributed as dist
 import numpy as np
 import random
 import argparse
+import json
 
 from model.RIFE import Model
 from dataset import *
@@ -15,8 +16,6 @@ from torch.utils.tensorboard import SummaryWriter
 from torch.utils.data.distributed import DistributedSampler
 
 device = torch.device("cuda")
-
-log_path = 'train_log'
 
 def get_learning_rate(step):
     if step < 2000:
@@ -38,19 +37,19 @@ def flow2rgb(flow_map_np):
 
 def train(model, local_rank):
     if local_rank == 0:
-        writer = SummaryWriter('train')
-        writer_val = SummaryWriter('validate')
+        writer = SummaryWriter(os.path.join(args.log_dir, 'train'))
+        writer_val = SummaryWriter(os.path.join(args.log_dir, 'validate'))
     else:
         writer = None
         writer_val = None
     step = 0
     nr_eval = 0
-    dataset = VimeoDataset('train')
+    dataset = VimeoDataset('train', args.data_root)
     sampler = DistributedSampler(dataset)
-    train_data = DataLoader(dataset, batch_size=args.batch_size, num_workers=8, pin_memory=True, drop_last=True, sampler=sampler)
+    train_data = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.num_workers, pin_memory=True, drop_last=True, sampler=sampler)
     args.step_per_epoch = train_data.__len__()
-    dataset_val = VimeoDataset('validation')
-    val_data = DataLoader(dataset_val, batch_size=16, pin_memory=True, num_workers=8)
+    dataset_val = VimeoDataset('validation', args.data_root)
+    val_data = DataLoader(dataset_val, batch_size=16, pin_memory=True, num_workers=args.num_workers)
     print('training...')
     time_stamp = time.time()
     for epoch in range(args.epoch):
@@ -86,12 +85,12 @@ def train(model, local_rank):
                     writer.add_image(str(i) + '/mask', mask[i], step, dataformats='HWC')
                 writer.flush()
             if local_rank == 0:
-                print('epoch:{} {}/{} time:{:.2f}+{:.2f} loss_l1:{:.4e}'.format(epoch, i, args.step_per_epoch, data_time_interval, train_time_interval, info['loss_l1']))
+                print('epoch:{} {}/{} time:{:.2f}+{:.2f} loss_l1:{:.4e}'.format(epoch, i, args.step_per_epoch, data_time_interval, train_time_interval, info['loss_l1']), flush=True)
             step += 1
         nr_eval += 1
-        if nr_eval % 5 == 0:
+        if nr_eval % args.eval_interval == 0:
             evaluate(model, val_data, step, local_rank, writer_val)
-        model.save_model(log_path, local_rank)    
+        model.save_model(args.log_dir, local_rank)
         dist.barrier()
 
 def evaluate(model, val_data, nr_eval, local_rank, writer_val):
@@ -132,16 +131,36 @@ def evaluate(model, val_data, nr_eval, local_rank, writer_val):
 
     if local_rank != 0:
         return
-    writer_val.add_scalar('psnr', np.array(psnr_list).mean(), nr_eval)
-    writer_val.add_scalar('psnr_teacher', np.array(psnr_list_teacher).mean(), nr_eval)
+    metrics = {
+        'step': nr_eval,
+        'loss_l1': float(np.mean(loss_l1_list)),
+        'loss_tea': float(np.mean(loss_tea_list)),
+        'loss_distill': float(np.mean(loss_distill_list)),
+        'psnr': float(np.mean(psnr_list)),
+        'psnr_teacher': float(np.mean(psnr_list_teacher)),
+        'eval_time_s': eval_time_interval,
+    }
+    print('eval ' + json.dumps(metrics), flush=True)
+    with open(os.path.join(args.log_dir, 'eval.jsonl'), 'a') as f:
+        f.write(json.dumps(metrics) + '\n')
+    for key in ('loss_l1', 'psnr', 'psnr_teacher'):
+        writer_val.add_scalar(key, metrics[key], nr_eval)
         
 if __name__ == "__main__":    
     parser = argparse.ArgumentParser()
     parser.add_argument('--epoch', default=300, type=int)
     parser.add_argument('--batch_size', default=16, type=int, help='minibatch size')
-    parser.add_argument('--local_rank', default=0, type=int, help='local rank')
-    parser.add_argument('--world_size', default=4, type=int, help='world size')
+    parser.add_argument('--data_root', default=os.environ.get('RIFE_DATA_ROOT'), help='Vimeo90K triplet root (default: $RIFE_DATA_ROOT)')
+    parser.add_argument('--log_dir', default='train_log', help='checkpoints, tensorboard and eval.jsonl')
+    parser.add_argument('--num_workers', default=8, type=int)
+    parser.add_argument('--eval_interval', default=5, type=int, help='evaluate every N epochs')
     args = parser.parse_args()
+    if args.data_root is None:
+        parser.error('--data_root or RIFE_DATA_ROOT is required')
+    # torchrun provides the rank layout through the environment.
+    args.local_rank = int(os.environ['LOCAL_RANK'])
+    args.world_size = int(os.environ['WORLD_SIZE'])
+    os.makedirs(args.log_dir, exist_ok=True)
     torch.distributed.init_process_group(backend="nccl", world_size=args.world_size)
     torch.cuda.set_device(args.local_rank)
     seed = 1234
