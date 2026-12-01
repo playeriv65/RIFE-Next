@@ -127,7 +127,8 @@ def train(model, accelerator):
     val_data = DataLoader(dataset_val, batch_size=16, pin_memory=True, num_workers=args.num_workers)
 
     state = TrainState(epoch_total=args.epoch, batch_size=args.batch_size,
-                       world_size=args.world_size, step_per_epoch=args.step_per_epoch)
+                       world_size=args.world_size, step_per_epoch=args.step_per_epoch,
+                       mixed_precision=args.mixed_precision)
     accelerator.register_for_checkpointing(state)
     resume = latest_checkpoint()
     if resume is not None:
@@ -257,11 +258,13 @@ if __name__ == "__main__":
     parser.add_argument('--eval_interval', default=5, type=int, help='evaluate every N epochs')
     parser.add_argument('--stop_at', default=0, type=float,
                         help='unix time: exit 0 at the last epoch boundary before this (0 = never)')
+    parser.add_argument('--mixed_precision', default='no', choices=['no', 'fp16'],
+                        help='no = upstream fp32; fp16 = autocast + GradScaler (changes numerics)')
     args = parser.parse_args()
     if args.data_root is None:
         parser.error('--data_root or RIFE_DATA_ROOT is required')
     # Accelerate reads the torchrun rank layout and creates the process group.
-    accelerator = Accelerator(mixed_precision='no')
+    accelerator = Accelerator(mixed_precision=args.mixed_precision)
     device = accelerator.device
     args.local_rank = accelerator.local_process_index
     args.world_size = accelerator.num_processes
