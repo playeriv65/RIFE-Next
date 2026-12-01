@@ -8,14 +8,90 @@ import numpy as np
 import random
 import argparse
 import json
+import shutil
 
+from accelerate import Accelerator
 from model.RIFE import Model
 from dataset import *
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.tensorboard import SummaryWriter
 from torch.utils.data.distributed import DistributedSampler
 
-device = torch.device("cuda")
+CKPT_DIR = 'checkpoints'
+LATEST = 'latest'
+KEEP_CHECKPOINTS = 2
+
+
+class TrainState:
+    """Loop counters saved with Accelerate's save_state; the schedule is a function of `step`."""
+
+    def __init__(self, **config):
+        self.config = config
+        self.epoch = 0
+        self.step = 0
+        self.nr_eval = 0
+
+    def state_dict(self):
+        return {'config': self.config, 'epoch': self.epoch, 'step': self.step,
+                'nr_eval': self.nr_eval}
+
+    def load_state_dict(self, state):
+        if state['config'] != self.config:
+            raise SystemExit(f"checkpoint config {state['config']} != current {self.config}; "
+                             'use a new --log_dir')
+        self.epoch = state['epoch']
+        self.step = state['step']
+        self.nr_eval = state['nr_eval']
+
+
+def save_checkpoint(accelerator, state):
+    """Write <log_dir>/checkpoints/step_N atomically, then point `latest` at it.
+
+    Called only at epoch boundaries, before the next DataLoader iterator draws its seed from the
+    torch RNG, so a resumed run continues bit-for-bit like an uninterrupted one.
+    """
+    root = os.path.join(args.log_dir, CKPT_DIR)
+    name = f'step_{state.step:08d}'
+    tmp = os.path.join(root, name + '.tmp')
+    accelerator.wait_for_everyone()
+    if accelerator.is_main_process and os.path.exists(tmp):
+        shutil.rmtree(tmp)
+    accelerator.wait_for_everyone()
+    accelerator.save_state(tmp)
+    accelerator.wait_for_everyone()
+    if accelerator.is_main_process:
+        final = os.path.join(root, name)
+        if os.path.exists(final):
+            shutil.rmtree(final)
+        os.replace(tmp, final)
+        with open(os.path.join(root, LATEST + '.tmp'), 'w') as f:
+            f.write(name + '\n')
+        os.replace(os.path.join(root, LATEST + '.tmp'), os.path.join(root, LATEST))
+        done = sorted(d for d in os.listdir(root) if d.startswith('step_') and not d.endswith('.tmp'))
+        for old in done[:-KEEP_CHECKPOINTS]:
+            shutil.rmtree(os.path.join(root, old))
+        print(f'checkpoint {final} epoch={state.epoch} step={state.step}', flush=True)
+    accelerator.wait_for_everyone()
+
+
+def latest_checkpoint():
+    marker = os.path.join(args.log_dir, CKPT_DIR, LATEST)
+    if not os.path.exists(marker):
+        return None
+    with open(marker) as f:
+        path = os.path.join(args.log_dir, CKPT_DIR, f.read().strip())
+    if not os.path.isdir(path):
+        raise SystemExit(f'{marker} names missing checkpoint {path}')
+    return path
+
+
+def no_time_for_epoch(accelerator, epoch_seconds):
+    """True on every rank if any rank expects the next epoch to end after --stop_at."""
+    if args.stop_at <= 0:
+        return False
+    flag = torch.tensor([float(time.time() + epoch_seconds >= args.stop_at)], device=accelerator.device)
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+    return bool(flag.item())
 
 def get_learning_rate(step):
     if step < 2000:
@@ -35,24 +111,47 @@ def flow2rgb(flow_map_np):
     rgb_map[:, :, 2] += normalized_flow_map[:, :, 1]
     return rgb_map.clip(0, 1)
 
-def train(model, local_rank):
+def train(model, accelerator):
+    local_rank = accelerator.process_index
     if local_rank == 0:
         writer = SummaryWriter(os.path.join(args.log_dir, 'train'))
         writer_val = SummaryWriter(os.path.join(args.log_dir, 'validate'))
     else:
         writer = None
         writer_val = None
-    step = 0
-    nr_eval = 0
     dataset = VimeoDataset('train', args.data_root)
     sampler = DistributedSampler(dataset)
     train_data = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.num_workers, pin_memory=True, drop_last=True, sampler=sampler)
     args.step_per_epoch = train_data.__len__()
     dataset_val = VimeoDataset('validation', args.data_root)
     val_data = DataLoader(dataset_val, batch_size=16, pin_memory=True, num_workers=args.num_workers)
+
+    state = TrainState(epoch_total=args.epoch, batch_size=args.batch_size,
+                       world_size=args.world_size, step_per_epoch=args.step_per_epoch)
+    accelerator.register_for_checkpointing(state)
+    resume = latest_checkpoint()
+    if resume is not None:
+        # Restores flownet, AdamW moments, Python/NumPy/torch/CUDA RNG of every rank and `state`.
+        accelerator.load_state(resume)
+        if local_rank == 0:
+            print(f'resumed from {resume} epoch={state.epoch} step={state.step}', flush=True)
+    if state.epoch >= args.epoch:
+        if local_rank == 0:
+            print(f'training already complete ({args.epoch} epochs)', flush=True)
+        return
+    step = state.step
+    nr_eval = state.nr_eval
     print('training...')
     time_stamp = time.time()
-    for epoch in range(args.epoch):
+    longest_epoch = 0.0
+    for epoch in range(state.epoch, args.epoch):
+        # The newest checkpoint already holds this point, so stopping here loses nothing.
+        if no_time_for_epoch(accelerator, longest_epoch):
+            if local_rank == 0:
+                print(f'stopped before epoch {epoch}: next epoch (~{longest_epoch:.0f} s) would pass '
+                      '--stop_at', flush=True)
+            return
+        epoch_start = time.time()
         sampler.set_epoch(epoch)
         for i, data in enumerate(train_data):
             data_time_interval = time.time() - time_stamp
@@ -91,7 +190,9 @@ def train(model, local_rank):
         if nr_eval % args.eval_interval == 0:
             evaluate(model, val_data, step, local_rank, writer_val)
         model.save_model(args.log_dir, local_rank)
-        dist.barrier()
+        state.epoch, state.step, state.nr_eval = epoch + 1, step, nr_eval
+        save_checkpoint(accelerator, state)
+        longest_epoch = max(longest_epoch, time.time() - epoch_start)
 
 def evaluate(model, val_data, nr_eval, local_rank, writer_val):
     loss_l1_list = []
@@ -154,22 +255,26 @@ if __name__ == "__main__":
     parser.add_argument('--log_dir', default='train_log', help='checkpoints, tensorboard and eval.jsonl')
     parser.add_argument('--num_workers', default=8, type=int)
     parser.add_argument('--eval_interval', default=5, type=int, help='evaluate every N epochs')
+    parser.add_argument('--stop_at', default=0, type=float,
+                        help='unix time: exit 0 at the last epoch boundary before this (0 = never)')
     args = parser.parse_args()
     if args.data_root is None:
         parser.error('--data_root or RIFE_DATA_ROOT is required')
-    # torchrun provides the rank layout through the environment.
-    args.local_rank = int(os.environ['LOCAL_RANK'])
-    args.world_size = int(os.environ['WORLD_SIZE'])
+    # Accelerate reads the torchrun rank layout and creates the process group.
+    accelerator = Accelerator(mixed_precision='no')
+    device = accelerator.device
+    args.local_rank = accelerator.local_process_index
+    args.world_size = accelerator.num_processes
+    if args.world_size != int(os.environ.get('WORLD_SIZE', '1')):
+        raise SystemExit(f"Accelerate sees {args.world_size} processes, torchrun started "
+                         f"{os.environ.get('WORLD_SIZE')}: {accelerator.state.distributed_type}")
     os.makedirs(args.log_dir, exist_ok=True)
-    torch.cuda.set_device(args.local_rank)
-    torch.distributed.init_process_group(backend="nccl", world_size=args.world_size, device_id=torch.device("cuda", args.local_rank))
     seed = 1234
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.benchmark = True
-    model = Model(args.local_rank)
-    train(model, args.local_rank)
-    dist.destroy_process_group()
-        
+    model = Model(accelerator=accelerator)
+    train(model, accelerator)
+    accelerator.end_training()
