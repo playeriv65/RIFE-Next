@@ -9,8 +9,9 @@ from torch.utils.data import DataLoader, Dataset
 cv2.setNumThreads(1)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 class VimeoDataset(Dataset):
-    def __init__(self, dataset_name, data_root, batch_size=32):
+    def __init__(self, dataset_name, data_root, batch_size=32, full_trainlist=False):
         self.batch_size = batch_size
+        self.full_trainlist = full_trainlist
         self.dataset_name = dataset_name
         self.h = 256
         self.w = 448
@@ -31,7 +32,7 @@ class VimeoDataset(Dataset):
     def load_data(self):
         cnt = int(len(self.trainlist) * 0.95)
         if self.dataset_name == 'train':
-            self.meta_data = self.trainlist[:cnt]
+            self.meta_data = self.trainlist if self.full_trainlist else self.trainlist[:cnt]
         elif self.dataset_name == 'test':
             self.meta_data = self.testlist
         else:

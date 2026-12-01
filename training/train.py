@@ -94,12 +94,13 @@ def no_time_for_epoch(accelerator, epoch_seconds):
     return bool(flag.item())
 
 def get_learning_rate(step):
-    if step < 2000:
-        mul = step / 2000.
-        return 3e-4 * mul
+    """Linear warmup to --lr_max, then cosine annealing to --lr_min at the last step."""
+    if step < args.warmup_steps:
+        mul = step / float(args.warmup_steps)
+        return args.lr_max * mul
     else:
-        mul = np.cos((step - 2000) / (args.epoch * args.step_per_epoch - 2000.) * math.pi) * 0.5 + 0.5
-        return (3e-4 - 3e-6) * mul + 3e-6
+        mul = np.cos((step - args.warmup_steps) / (args.epoch * args.step_per_epoch - float(args.warmup_steps)) * math.pi) * 0.5 + 0.5
+        return (args.lr_max - args.lr_min) * mul + args.lr_min
 
 def flow2rgb(flow_map_np):
     h, w, _ = flow_map_np.shape
@@ -119,7 +120,7 @@ def train(model, accelerator):
     else:
         writer = None
         writer_val = None
-    dataset = VimeoDataset('train', args.data_root)
+    dataset = VimeoDataset('train', args.data_root, full_trainlist=args.full_trainlist)
     sampler = DistributedSampler(dataset)
     train_data = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.num_workers, pin_memory=True, drop_last=True, sampler=sampler)
     args.step_per_epoch = train_data.__len__()
@@ -128,7 +129,9 @@ def train(model, accelerator):
 
     state = TrainState(epoch_total=args.epoch, batch_size=args.batch_size,
                        world_size=args.world_size, step_per_epoch=args.step_per_epoch,
-                       mixed_precision=args.mixed_precision)
+                       mixed_precision=args.mixed_precision, lr_max=args.lr_max,
+                       lr_min=args.lr_min, warmup_steps=args.warmup_steps,
+                       weight_decay=args.weight_decay, full_trainlist=args.full_trainlist)
     accelerator.register_for_checkpointing(state)
     resume = latest_checkpoint()
     if resume is not None:
@@ -260,6 +263,15 @@ if __name__ == "__main__":
                         help='unix time: exit 0 at the last epoch boundary before this (0 = never)')
     parser.add_argument('--mixed_precision', default='no', choices=['no', 'fp16'],
                         help='no = upstream fp32; fp16 = autocast + GradScaler (changes numerics)')
+    # Defaults are the upstream code; the paper (arXiv v12, Sec. 3.4) states lr 1e-4 -> 1e-5
+    # without warmup, weight decay 1e-4 and the whole train list.
+    parser.add_argument('--lr_max', default=3e-4, type=float, help='LR after warmup (for 4 GPUs)')
+    parser.add_argument('--lr_min', default=3e-6, type=float, help='LR at the last step (for 4 GPUs)')
+    parser.add_argument('--warmup_steps', default=2000, type=int, help='linear LR warmup steps')
+    parser.add_argument('--weight_decay', default=1e-3, type=float, help='AdamW weight decay')
+    parser.add_argument('--full_trainlist', action='store_true',
+                        help='train on all of tri_trainlist.txt; validation still reads its last 5%%, '
+                             'which then overlaps training')
     args = parser.parse_args()
     if args.data_root is None:
         parser.error('--data_root or RIFE_DATA_ROOT is required')
@@ -278,6 +290,6 @@ if __name__ == "__main__":
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.benchmark = True
-    model = Model(accelerator=accelerator)
+    model = Model(accelerator=accelerator, weight_decay=args.weight_decay)
     train(model, accelerator)
     accelerator.end_training()
