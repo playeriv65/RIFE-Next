@@ -62,7 +62,7 @@ def command(train_root, policies, log_dir):
 
 def rows(path):
     """Rows by step, last write wins (a killed run may have logged past its last checkpoint)."""
-    drop = {'wall_time', 'eval_time_s', 'data_s', 'step_s'}
+    drop = {'wall_time', 'eval_time_s', 's_per_step', 'data_wait_s_per_step', 'max_mem_gb'}
     out = {}
     with open(path) as f:
         lines = f.read().splitlines()

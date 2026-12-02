@@ -242,7 +242,8 @@ def train(model, accelerator, recipe):
             f'{step_per_epoch} steps/epoch, {total_steps} steps',
             flush=True,
         )
-    time_stamp = time.time()
+    window_start = step_end = time.time()
+    data_wait = 0.0
     longest_epoch = 0.0
     proxy = None
     for epoch in range(state.epoch, args.epoch):
@@ -258,7 +259,7 @@ def train(model, accelerator, recipe):
         epoch_start = time.time()
         sampler.set_epoch(epoch)
         for i, data in enumerate(train_data):
-            data_time = time.time() - time_stamp
+            data_wait += time.time() - step_end
             imgs, gt, timestep = to_batch(data, accelerator.device)
             # Each batch is trained together with its horizontal mirror (author's train.py).
             imgs = torch.cat((imgs, imgs.flip(-1)), 0)
@@ -269,15 +270,20 @@ def train(model, accelerator, recipe):
             step += 1
             if step % args.log_interval == 0:
                 vals = {k: v.item() for k, v in info.items()}
-                train_time = time.time() - time_stamp - data_time
-                time_stamp = time.time()
+                now = time.time()
+                s_per_step = (now - window_start) / args.log_interval
+                data_wait_per_step = data_wait / args.log_interval
+                window_start, data_wait = now, 0.0
                 if main:
                     row = {
                         'step': step,
                         'epoch': epoch,
                         'lr': lr,
-                        'data_s': data_time,
-                        'step_s': train_time,
+                        's_per_step': s_per_step,
+                        'data_wait_s_per_step': data_wait_per_step,
+                        'max_mem_gb': torch.cuda.max_memory_allocated() / 2**30
+                        if torch.cuda.is_available()
+                        else 0.0,
                         **vals,
                     }
                     print('train ' + json.dumps(row), flush=True)
@@ -286,6 +292,7 @@ def train(model, accelerator, recipe):
                     for k, v in vals.items():
                         writer.add_scalar(f'loss/{k}', v, step)
                     writer.add_scalar('learning_rate', lr, step)
+            step_end = time.time()
         if (epoch + 1) % args.eval_interval == 0:
             evaluate(model, val_data, lpips_fn, accelerator, step, epoch + 1, writer)
         if main:
@@ -295,7 +302,8 @@ def train(model, accelerator, recipe):
         state.epoch, state.step = epoch + 1, step
         save_checkpoint(accelerator, state)
         longest_epoch = max(longest_epoch, time.time() - epoch_start)
-        time_stamp = time.time()
+        window_start = step_end = time.time()
+        data_wait = 0.0
     if proxy is not None:
         proxy.wait()
 
