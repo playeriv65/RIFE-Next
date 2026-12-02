@@ -5,6 +5,8 @@ import json
 import os
 import random
 import shutil
+import subprocess
+import sys
 import time
 
 import numpy as np
@@ -93,6 +95,32 @@ def no_time_for_epoch(accelerator, epoch_seconds):
         [float(time.time() + epoch_seconds >= args.stop_at)], device=accelerator.device
     )
     return bool(accelerator.reduce(flag, 'sum').item() > 0)
+
+
+def launch_proxy(epoch, step, previous):
+    """Start scripts/proxy_eval.py on --proxy_gpu for the newest flownet.pkl without blocking
+    training; skipped while the previous proxy run is still going. Returns the running process."""
+    if previous is not None and previous.poll() is None:
+        print(f'proxy eval of epoch {epoch} skipped: previous run still going', flush=True)
+        return previous
+    out = os.path.join(args.log_dir, 'proxy', f'epoch_{epoch:03d}')
+    os.makedirs(out, exist_ok=True)
+    cmd = [
+        sys.executable,
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), 'scripts', 'proxy_eval.py'),
+        '--flownet',
+        os.path.join(args.log_dir, 'flownet.pkl'),
+        '--out',
+        out,
+        '--gpu',
+        str(args.proxy_gpu),
+        '--meta',
+        json.dumps({'epoch': epoch, 'step': step}),
+    ]
+    if args.proxy_numa is not None:
+        cmd += ['--numa', str(args.proxy_numa)]
+    with open(os.path.join(out, 'launcher.log'), 'w') as log:
+        return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 
 
 def to_batch(data, device):
@@ -216,6 +244,7 @@ def train(model, accelerator, recipe):
         )
     time_stamp = time.time()
     longest_epoch = 0.0
+    proxy = None
     for epoch in range(state.epoch, args.epoch):
         # The newest checkpoint already holds this point, so stopping here loses nothing.
         if no_time_for_epoch(accelerator, longest_epoch):
@@ -261,10 +290,14 @@ def train(model, accelerator, recipe):
             evaluate(model, val_data, lpips_fn, accelerator, step, epoch + 1, writer)
         if main:
             model.save_weights(args.log_dir)
+            if args.proxy_gpu is not None:
+                proxy = launch_proxy(epoch + 1, step, proxy)
         state.epoch, state.step = epoch + 1, step
         save_checkpoint(accelerator, state)
         longest_epoch = max(longest_epoch, time.time() - epoch_start)
         time_stamp = time.time()
+    if proxy is not None:
+        proxy.wait()
 
 
 def parse_args():
@@ -306,6 +339,16 @@ def parse_args():
     )
     parser.add_argument('--val_batch_size', default=16, type=int)
     parser.add_argument('--log_interval', default=50, type=int, help='steps between train log rows')
+    parser.add_argument(
+        '--proxy_gpu',
+        default=None,
+        type=int,
+        help='GPU for the per-epoch proxy benchmark (scripts/proxy_eval.py, separate '
+        'process; needs VFI_BENCH_REPO and RIFE_WEIGHTS_ROOT); default: off',
+    )
+    parser.add_argument(
+        '--proxy_numa', default=None, type=int, help='NUMA node to bind the proxy run to'
+    )
     parser.add_argument('--seed', default=1234, type=int)
     parser.add_argument(
         '--stop_at',
