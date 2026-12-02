@@ -96,7 +96,7 @@ def check(
         by[r["split"]].add(source_key(ds, r["seq"]))
     if by["train"] & by["val"]:
         errs.append(f"train/val share {len(by['train'] & by['val'])} source keys")
-    tk = test_keys(ds, cfg, src, ev)
+    tk = test_keys(ds, cfg, src, ev) if src else set()
     leak = (by["train"] | by["val"]) & tk
     if leak:
         errs.append(f"{len(leak)} source keys in test lists: {sorted(leak)[:3]}")
@@ -134,10 +134,17 @@ def main() -> None:
     ap.add_argument("--only", nargs="+", choices=DATASETS, default=DATASETS)
     ap.add_argument("--decode", type=int, default=12)
     ap.add_argument("--out", type=Path)
+    ap.add_argument(
+        "--no-test-lists",
+        action="store_true",
+        help="skip the test-list check (host without the sources)",
+    )
     a = ap.parse_args()
     cfg = common.load_config()
     root = a.out or need_env("RIFE_TRAIN_ROOT")
-    src, ev = need_env("RIFE_SRC_ROOT"), need_env("RIFE_EVAL_ROOT")
+    src, ev = (
+        (None, None) if a.no_test_lists else (need_env("RIFE_SRC_ROOT"), need_env("RIFE_EVAL_ROOT"))
+    )
     bad = 0
     for ds in a.only:
         errs = check(ds, root, cfg, src, ev, a.decode, random.Random(0))
