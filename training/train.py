@@ -326,6 +326,11 @@ def parse_args():
         '--datasets', default='vimeo_triplet', help='name[:weight],... (see dataset.py)'
     )
     parser.add_argument(
+        '--val_datasets',
+        default=None,
+        help='datasets whose val sequences are evaluated (names only); default: --datasets',
+    )
+    parser.add_argument(
         '--train_root', default=os.environ.get('RIFE_TRAIN_ROOT'), help='default: $RIFE_TRAIN_ROOT'
     )
     parser.add_argument(
