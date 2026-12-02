@@ -194,7 +194,10 @@ def train(model, accelerator, recipe):
     )
     step_per_epoch = len(train_data)
     total_steps = args.epoch * step_per_epoch
-    dataset_val = FrameDataset(args.train_root, mix, 'val', args.dataset_policies, args.val_size)
+    val_mix = parse_mix(args.val_datasets) if args.val_datasets else mix
+    dataset_val = FrameDataset(
+        args.train_root, val_mix, 'val', args.dataset_policies, args.val_size
+    )
     shard = list(range(accelerator.process_index, len(dataset_val), accelerator.num_processes))
     val_data = DataLoader(
         Subset(dataset_val, shard),
@@ -213,6 +216,7 @@ def train(model, accelerator, recipe):
         world_size=accelerator.num_processes,
         step_per_epoch=step_per_epoch,
         datasets=args.datasets,
+        val_datasets=args.val_datasets,
         lr_peak=args.lr_peak,
         warmup_steps=args.warmup_steps,
         seed=args.seed,

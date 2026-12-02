@@ -46,7 +46,24 @@ window = 7
 allow_repeat = true
 resize = [{ p = 0.5, size = [640, 360] }]
 
+# Stored as 7 frames spanning 14 source frames (every 2nd), see docs/data.md; the author picks 3 of
+# 14 consecutive frames.
 [adobe240]
-window = 14
+window = 7
 allow_repeat = true
 resize = [{ p = 0.5, size = [640, 360] }]
+
+# Not in the author's reader; treated like Adobe240 (720p, 120 fps frames).
+[gopro]
+window = 7
+allow_repeat = true
+resize = [{ p = 0.5, size = [640, 360] }]
+
+# Not in the author's reader; stored 768x768 / 720x720 (native, already small): no resize.
+[x4k1000fps]
+window = 9
+allow_repeat = true
+
+[lavib]
+window = 7
+allow_repeat = true
