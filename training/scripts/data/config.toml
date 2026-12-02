@@ -1,0 +1,59 @@
+# Parameters of the training-data conversion (scripts/data/build.py). Paths are not set here:
+# RIFE_SRC_ROOT (vfi_bench), RIFE_EVAL_ROOT (ATD-12K under datasets/) and RIFE_TRAIN_ROOT (output)
+# come from the environment or .env.
+
+[common]
+seed = 0
+jpeg_quality = 95
+jpeg_optimize = true
+
+# ATD-12K: train_10k triplets are 1280x720 JPEG; copied byte for byte (no re-encode).
+[atd12k]
+src = "datasets/train_10k"            # relative to RIFE_EVAL_ROOT
+test_dirs = ["datasets/test_2k_540p", "datasets/test_2k_original"]
+val_target = 200                      # triplets, whole film groups
+frame_names = ["frame1.jpg", "frame2.jpg", "frame3.jpg"]
+
+# SportsSloMo: 30 fps 1280x720 videos; train list = third-party train_vfi.txt, test list = test_vfi.txt.
+[sportsslomo]
+videos = "SportsSloMo/videos"
+train_list = "SportsSloMo/splits/SportsSloMo_VFI_Splits/train_vfi.txt"
+test_list = "SportsSloMo/splits/SportsSloMo_VFI_Splits/test_vfi.txt"
+window = 7                            # consecutive frames per sequence (author's SportsSloMo window)
+train_windows_per_clip = 2
+val_clips = 150
+val_windows_per_clip = 1
+
+# Adobe240: 240 fps 1280x720 videos; Super SloMo train/test lists.
+[adobe240]
+videos = "Adobe240/raw/original_high_fps_videos"
+train_list = "Adobe240/supersloMo_train_list.txt"
+test_list = "Adobe240/supersloMo_test_list.txt"
+span = 14                             # source frames per window (author's Adobe240 window)
+stride = 2                            # keep every 2nd frame of the window -> 7 frames at 120 fps
+keep_every_nth_window = 2
+val_videos = 4
+
+# GoPro_Large_all: sharp 240 fps 1280x720 frames; official train/test sequence dirs.
+[gopro]
+root = "GoPro/large_all"
+span = 14
+stride = 2
+keep_every_nth_window = 1
+val_seqs = 2
+
+# X4K1000FPS train: 768x768 crops, 65 frames at 1000 fps per clip.
+[x4k1000fps]
+root = "X4K1000FPS"
+stride = 8                            # frames 0,8,...,64 -> 9 frames at 125 fps
+keep_every_nth_clip = 2
+val_scenes = 3
+chroma_444 = true
+
+# LAVIB: 1296x1296 60 fps 1 s clips; official train.csv / val.csv, all test*.csv names excluded.
+[lavib]
+root = "LAVIB"
+window = 7
+train_clips = 6000
+val_clips = 300
+size = 720                            # square output side, INTER_AREA
