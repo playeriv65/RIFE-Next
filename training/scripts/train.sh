@@ -1,7 +1,7 @@
 #!/bin/bash
-# Launch RIFE training with torchrun on one machine.
+# Launch Practical-RIFE training with torchrun on one machine.
 # Usage: GPUS=0,1,2,3 NUMA_NODE=0 [RUN_NAME=name] scripts/train.sh [train.py args...]
-# Checkpoints, tensorboard and eval.jsonl go to $RIFE_RUN_ROOT/<run>; stdout to logs/<run>.log.
+# Checkpoints, flownet.pkl, tensorboard, train.jsonl and eval.jsonl go to $RIFE_RUN_ROOT/<run>; stdout to logs/<run>.log.
 # Relaunching with the same RUN_NAME resumes from <run>/checkpoints.
 # Runs .venv/bin/python directly: `uv run` would re-sync the default CUDA group.
 set -euo pipefail
@@ -19,7 +19,7 @@ if [[ -n "${NUMA_NODE:-}" ]]; then BIND=(numactl --cpunodebind="$NUMA_NODE" --me
 
 {
   echo "=== $(date -Is) host=$(hostname -s) run=$RUN gpus=$GPUS nproc=$NPROC numa=${NUMA_NODE:-none}"
-  echo "data=$RIFE_DATA_ROOT run_dir=$RUN_DIR commit=$(git rev-parse --short HEAD) dirty_files=$(git status --short | wc -l) args=$*"
+  echo "train_root=$RIFE_TRAIN_ROOT torch_home=$TORCH_HOME run_dir=$RUN_DIR commit=$(git rev-parse --short HEAD) dirty_files=$(git status --short | wc -l) args=$*"
   .venv/bin/python -c "import torch,accelerate;print('torch',torch.__version__,'accelerate',accelerate.__version__)"
   nvidia-smi --query-gpu=index,name,driver_version --format=csv,noheader
 } | tee -a "logs/$RUN.log"

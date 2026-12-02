@@ -1,21 +1,21 @@
-import os
-import cv2
-import math
-import time
-import torch
-import torch.distributed as dist
-import numpy as np
-import random
+"""Practical-RIFE v4.25 training on HF Accelerate (torchrun launch, DDP, epoch-boundary resume)."""
+
 import argparse
 import json
+import os
+import random
 import shutil
+import time
 
+import numpy as np
+import torch
 from accelerate import Accelerator
-from model.RIFE import Model
-from dataset import *
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Subset
 from torch.utils.tensorboard import SummaryWriter
-from torch.utils.data.distributed import DistributedSampler
+
+from dataset import FrameDataset, MixSampler, parse_mix
+from model.recipe import learning_rate, load_recipe
+from model.trainer import Model
 
 CKPT_DIR = 'checkpoints'
 LATEST = 'latest'
@@ -29,19 +29,17 @@ class TrainState:
         self.config = config
         self.epoch = 0
         self.step = 0
-        self.nr_eval = 0
 
     def state_dict(self):
-        return {'config': self.config, 'epoch': self.epoch, 'step': self.step,
-                'nr_eval': self.nr_eval}
+        return {'config': self.config, 'epoch': self.epoch, 'step': self.step}
 
     def load_state_dict(self, state):
         if state['config'] != self.config:
-            raise SystemExit(f"checkpoint config {state['config']} != current {self.config}; "
-                             'use a new --log_dir')
+            raise SystemExit(
+                f'checkpoint config {state["config"]} != current {self.config}; use a new --log_dir'
+            )
         self.epoch = state['epoch']
         self.step = state['step']
-        self.nr_eval = state['nr_eval']
 
 
 def save_checkpoint(accelerator, state):
@@ -67,7 +65,9 @@ def save_checkpoint(accelerator, state):
         with open(os.path.join(root, LATEST + '.tmp'), 'w') as f:
             f.write(name + '\n')
         os.replace(os.path.join(root, LATEST + '.tmp'), os.path.join(root, LATEST))
-        done = sorted(d for d in os.listdir(root) if d.startswith('step_') and not d.endswith('.tmp'))
+        done = sorted(
+            d for d in os.listdir(root) if d.startswith('step_') and not d.endswith('.tmp')
+        )
         for old in done[:-KEEP_CHECKPOINTS]:
             shutil.rmtree(os.path.join(root, old))
         print(f'checkpoint {final} epoch={state.epoch} step={state.step}', flush=True)
@@ -89,207 +89,268 @@ def no_time_for_epoch(accelerator, epoch_seconds):
     """True on every rank if any rank expects the next epoch to end after --stop_at."""
     if args.stop_at <= 0:
         return False
-    flag = torch.tensor([float(time.time() + epoch_seconds >= args.stop_at)], device=accelerator.device)
-    dist.all_reduce(flag, op=dist.ReduceOp.MAX)
-    return bool(flag.item())
+    flag = torch.tensor(
+        [float(time.time() + epoch_seconds >= args.stop_at)], device=accelerator.device
+    )
+    return bool(accelerator.reduce(flag, 'sum').item() > 0)
 
-def get_learning_rate(step):
-    """Linear warmup to --lr_max, then cosine annealing to --lr_min at the last step."""
-    if step < args.warmup_steps:
-        mul = step / float(args.warmup_steps)
-        return args.lr_max * mul
-    else:
-        mul = np.cos((step - args.warmup_steps) / (args.epoch * args.step_per_epoch - float(args.warmup_steps)) * math.pi) * 0.5 + 0.5
-        return (args.lr_max - args.lr_min) * mul + args.lr_min
 
-def flow2rgb(flow_map_np):
-    h, w, _ = flow_map_np.shape
-    rgb_map = np.ones((h, w, 3)).astype(np.float32)
-    normalized_flow_map = flow_map_np / (np.abs(flow_map_np).max())
-    
-    rgb_map[:, :, 0] += normalized_flow_map[:, :, 0]
-    rgb_map[:, :, 1] -= 0.5 * (normalized_flow_map[:, :, 0] + normalized_flow_map[:, :, 1])
-    rgb_map[:, :, 2] += normalized_flow_map[:, :, 1]
-    return rgb_map.clip(0, 1)
+def to_batch(data, device):
+    data_gpu, timestep = data
+    data_gpu = data_gpu.to(device, non_blocking=True) / 255.0
+    return data_gpu[:, :6], data_gpu[:, 6:9], timestep.to(device, non_blocking=True)
 
-def train(model, accelerator):
-    local_rank = accelerator.process_index
-    if local_rank == 0:
-        writer = SummaryWriter(os.path.join(args.log_dir, 'train'))
-        writer_val = SummaryWriter(os.path.join(args.log_dir, 'validate'))
-    else:
-        writer = None
-        writer_val = None
-    dataset = VimeoDataset('train', args.data_root, full_trainlist=args.full_trainlist)
-    sampler = DistributedSampler(dataset)
-    train_data = DataLoader(dataset, batch_size=args.batch_size, num_workers=args.num_workers, pin_memory=True, drop_last=True, sampler=sampler)
-    args.step_per_epoch = train_data.__len__()
-    dataset_val = VimeoDataset('validation', args.data_root)
-    val_data = DataLoader(dataset_val, batch_size=16, pin_memory=True, num_workers=args.num_workers)
 
-    state = TrainState(epoch_total=args.epoch, batch_size=args.batch_size,
-                       world_size=args.world_size, step_per_epoch=args.step_per_epoch,
-                       mixed_precision=args.mixed_precision, lr_max=args.lr_max,
-                       lr_min=args.lr_min, warmup_steps=args.warmup_steps,
-                       weight_decay=args.weight_decay, full_trainlist=args.full_trainlist)
+@torch.no_grad()
+def evaluate(model, val_data, lpips_fn, accelerator, step, epoch, writer):
+    """Held-out loss terms, PSNR and LPIPS(alex) of the EMA flow network, sharded over ranks."""
+    start = time.time()
+    names = None
+    sums = None
+    for data in val_data:
+        imgs, gt, timestep = to_batch(data, accelerator.device)
+        pred, tea, losses = model.evaluate_batch(imgs, gt, timestep)
+        if names is None:
+            names = list(losses)
+            sums = torch.zeros(4 + len(names), device=accelerator.device, dtype=torch.float64)
+        b = gt.shape[0]
+        mse = ((pred - gt) ** 2).mean((1, 2, 3))
+        mse_tea = ((tea - gt) ** 2).mean((1, 2, 3))
+        # Frames are BGR; LPIPS expects RGB in [-1, 1].
+        lp = lpips_fn(pred.flip(1) * 2 - 1, gt.flip(1) * 2 - 1).flatten()
+        sums[0] += b
+        sums[1] += (-10 * torch.log10(mse)).sum()
+        sums[2] += (-10 * torch.log10(mse_tea)).sum()
+        sums[3] += lp.sum()
+        for j, k in enumerate(names):
+            sums[4 + j] += losses[k].double() * b
+    sums = accelerator.reduce(sums, 'sum')
+    if not accelerator.is_main_process:
+        return
+    n = sums[0].item()
+    metrics = {
+        'step': step,
+        'epoch': epoch,
+        'n': int(n),
+        'psnr': sums[1].item() / n,
+        'psnr_teacher': sums[2].item() / n,
+        'lpips_alex': sums[3].item() / n,
+    }
+    metrics.update({k: sums[4 + j].item() / n for j, k in enumerate(names)})
+    metrics['eval_time_s'] = time.time() - start
+    metrics['wall_time'] = time.time()
+    print('eval ' + json.dumps(metrics), flush=True)
+    with open(os.path.join(args.log_dir, 'eval.jsonl'), 'a') as f:
+        f.write(json.dumps(metrics) + '\n')
+    for k, v in metrics.items():
+        if k not in ('step', 'epoch', 'n', 'eval_time_s', 'wall_time'):
+            writer.add_scalar(f'eval/{k}', v, step)
+
+
+def train(model, accelerator, recipe):
+    main = accelerator.is_main_process
+    writer = SummaryWriter(os.path.join(args.log_dir, 'tensorboard')) if main else None
+    mix = parse_mix(args.datasets)
+    dataset = FrameDataset(args.train_root, mix, 'train', args.dataset_policies)
+    sampler = MixSampler(
+        dataset, mix, accelerator.process_index, accelerator.num_processes, args.seed
+    )
+    train_data = DataLoader(
+        dataset,
+        batch_size=args.batch_size,
+        num_workers=args.num_workers,
+        pin_memory=True,
+        drop_last=True,
+        sampler=sampler,
+        persistent_workers=False,
+    )
+    step_per_epoch = len(train_data)
+    total_steps = args.epoch * step_per_epoch
+    dataset_val = FrameDataset(args.train_root, mix, 'val', args.dataset_policies, args.val_size)
+    shard = list(range(accelerator.process_index, len(dataset_val), accelerator.num_processes))
+    val_data = DataLoader(
+        Subset(dataset_val, shard),
+        batch_size=args.val_batch_size,
+        num_workers=args.num_workers,
+        pin_memory=True,
+    )
+    import lpips
+
+    lpips_fn = lpips.LPIPS(net='alex', verbose=False).to(accelerator.device).eval()
+
+    state = TrainState(
+        recipe=recipe,
+        epoch_total=args.epoch,
+        batch_size=args.batch_size,
+        world_size=accelerator.num_processes,
+        step_per_epoch=step_per_epoch,
+        datasets=args.datasets,
+        lr_peak=args.lr_peak,
+        warmup_steps=args.warmup_steps,
+        seed=args.seed,
+        init_weights=args.init_weights,
+        val_size=list(args.val_size),
+    )
     accelerator.register_for_checkpointing(state)
     resume = latest_checkpoint()
     if resume is not None:
-        # Restores flownet, AdamW moments, Python/NumPy/torch/CUDA RNG of every rank and `state`.
+        # Restores student, AdamW moments, EMA weights, Python/NumPy/torch/CUDA RNG of every rank
+        # and `state`.
         accelerator.load_state(resume)
-        if local_rank == 0:
+        if main:
             print(f'resumed from {resume} epoch={state.epoch} step={state.step}', flush=True)
+    else:
+        if args.init_weights:
+            model.load_weights(args.init_weights)
+        evaluate(model, val_data, lpips_fn, accelerator, 0, 0, writer)
     if state.epoch >= args.epoch:
-        if local_rank == 0:
+        if main:
             print(f'training already complete ({args.epoch} epochs)', flush=True)
         return
     step = state.step
-    nr_eval = state.nr_eval
-    print('training...')
+    if main:
+        print(
+            f'training... {len(dataset)} train sequences, {len(dataset_val)} val, '
+            f'{step_per_epoch} steps/epoch, {total_steps} steps',
+            flush=True,
+        )
     time_stamp = time.time()
     longest_epoch = 0.0
     for epoch in range(state.epoch, args.epoch):
         # The newest checkpoint already holds this point, so stopping here loses nothing.
         if no_time_for_epoch(accelerator, longest_epoch):
-            if local_rank == 0:
-                print(f'stopped before epoch {epoch}: next epoch (~{longest_epoch:.0f} s) would pass '
-                      '--stop_at', flush=True)
+            if main:
+                print(
+                    f'stopped before epoch {epoch}: next epoch (~{longest_epoch:.0f} s) would pass '
+                    '--stop_at',
+                    flush=True,
+                )
             return
         epoch_start = time.time()
         sampler.set_epoch(epoch)
         for i, data in enumerate(train_data):
-            data_time_interval = time.time() - time_stamp
-            time_stamp = time.time()
-            data_gpu, timestep = data
-            data_gpu = data_gpu.to(device, non_blocking=True) / 255.
-            timestep = timestep.to(device, non_blocking=True)
-            imgs = data_gpu[:, :6]
-            gt = data_gpu[:, 6:9]
-            learning_rate = get_learning_rate(step) * args.world_size / 4
-            pred, info = model.update(imgs, gt, learning_rate, training=True) # pass timestep if you are training RIFEm
-            train_time_interval = time.time() - time_stamp
-            time_stamp = time.time()
-            if step % 200 == 1 and local_rank == 0:
-                writer.add_scalar('learning_rate', learning_rate, step)
-                writer.add_scalar('loss/l1', info['loss_l1'], step)
-                writer.add_scalar('loss/tea', info['loss_tea'], step)
-                writer.add_scalar('loss/distill', info['loss_distill'], step)
-            if step % 1000 == 1 and local_rank == 0:
-                gt = (gt.permute(0, 2, 3, 1).detach().cpu().numpy() * 255).astype('uint8')
-                mask = (torch.cat((info['mask'], info['mask_tea']), 3).permute(0, 2, 3, 1).detach().cpu().numpy() * 255).astype('uint8')
-                pred = (pred.permute(0, 2, 3, 1).detach().cpu().numpy() * 255).astype('uint8')
-                merged_img = (info['merged_tea'].permute(0, 2, 3, 1).detach().cpu().numpy() * 255).astype('uint8')
-                flow0 = info['flow'].permute(0, 2, 3, 1).detach().cpu().numpy()
-                flow1 = info['flow_tea'].permute(0, 2, 3, 1).detach().cpu().numpy()
-                for i in range(5):
-                    imgs = np.concatenate((merged_img[i], pred[i], gt[i]), 1)[:, :, ::-1]
-                    writer.add_image(str(i) + '/img', imgs, step, dataformats='HWC')
-                    writer.add_image(str(i) + '/flow', np.concatenate((flow2rgb(flow0[i]), flow2rgb(flow1[i])), 1), step, dataformats='HWC')
-                    writer.add_image(str(i) + '/mask', mask[i], step, dataformats='HWC')
-                writer.flush()
-            if local_rank == 0:
-                print('epoch:{} {}/{} time:{:.2f}+{:.2f} loss_l1:{:.4e}'.format(epoch, i, args.step_per_epoch, data_time_interval, train_time_interval, info['loss_l1']), flush=True)
+            data_time = time.time() - time_stamp
+            imgs, gt, timestep = to_batch(data, accelerator.device)
+            # Each batch is trained together with its horizontal mirror (author's train.py).
+            imgs = torch.cat((imgs, imgs.flip(-1)), 0)
+            gt = torch.cat((gt, gt.flip(-1)), 0)
+            timestep = torch.cat((timestep, timestep.flip(-1)), 0)
+            lr = learning_rate(recipe, step, total_steps, args.lr_peak, args.warmup_steps)
+            _, info = model.update(imgs, gt, timestep, lr)
             step += 1
-        nr_eval += 1
-        if nr_eval % args.eval_interval == 0:
-            evaluate(model, val_data, step, local_rank, writer_val)
-        model.save_model(args.log_dir, local_rank)
-        state.epoch, state.step, state.nr_eval = epoch + 1, step, nr_eval
+            if step % args.log_interval == 0:
+                vals = {k: v.item() for k, v in info.items()}
+                train_time = time.time() - time_stamp - data_time
+                time_stamp = time.time()
+                if main:
+                    row = {
+                        'step': step,
+                        'epoch': epoch,
+                        'lr': lr,
+                        'data_s': data_time,
+                        'step_s': train_time,
+                        **vals,
+                    }
+                    print('train ' + json.dumps(row), flush=True)
+                    with open(os.path.join(args.log_dir, 'train.jsonl'), 'a') as f:
+                        f.write(json.dumps(row) + '\n')
+                    for k, v in vals.items():
+                        writer.add_scalar(f'loss/{k}', v, step)
+                    writer.add_scalar('learning_rate', lr, step)
+        if (epoch + 1) % args.eval_interval == 0:
+            evaluate(model, val_data, lpips_fn, accelerator, step, epoch + 1, writer)
+        if main:
+            model.save_weights(args.log_dir)
+        state.epoch, state.step = epoch + 1, step
         save_checkpoint(accelerator, state)
         longest_epoch = max(longest_epoch, time.time() - epoch_start)
+        time_stamp = time.time()
 
-def evaluate(model, val_data, nr_eval, local_rank, writer_val):
-    loss_l1_list = []
-    loss_distill_list = []
-    loss_tea_list = []
-    psnr_list = []
-    psnr_list_teacher = []
-    time_stamp = time.time()
-    for i, data in enumerate(val_data):
-        data_gpu, timestep = data
-        data_gpu = data_gpu.to(device, non_blocking=True) / 255.        
-        imgs = data_gpu[:, :6]
-        gt = data_gpu[:, 6:9]
-        with torch.no_grad():
-            pred, info = model.update(imgs, gt, training=False)
-            merged_img = info['merged_tea']
-        loss_l1_list.append(info['loss_l1'].cpu().numpy())
-        loss_tea_list.append(info['loss_tea'].cpu().numpy())
-        loss_distill_list.append(info['loss_distill'].cpu().numpy())
-        for j in range(gt.shape[0]):
-            psnr = -10 * math.log10(torch.mean((gt[j] - pred[j]) * (gt[j] - pred[j])).cpu().data)
-            psnr_list.append(psnr)
-            psnr = -10 * math.log10(torch.mean((merged_img[j] - gt[j]) * (merged_img[j] - gt[j])).cpu().data)
-            psnr_list_teacher.append(psnr)
-        gt = (gt.permute(0, 2, 3, 1).cpu().numpy() * 255).astype('uint8')
-        pred = (pred.permute(0, 2, 3, 1).cpu().numpy() * 255).astype('uint8')
-        merged_img = (merged_img.permute(0, 2, 3, 1).cpu().numpy() * 255).astype('uint8')
-        flow0 = info['flow'].permute(0, 2, 3, 1).cpu().numpy()
-        flow1 = info['flow_tea'].permute(0, 2, 3, 1).cpu().numpy()
-        if i == 0 and local_rank == 0:
-            for j in range(10):
-                imgs = np.concatenate((merged_img[j], pred[j], gt[j]), 1)[:, :, ::-1]
-                writer_val.add_image(str(j) + '/img', imgs.copy(), nr_eval, dataformats='HWC')
-                writer_val.add_image(str(j) + '/flow', flow2rgb(flow0[j][:, :, ::-1]), nr_eval, dataformats='HWC')
-    
-    eval_time_interval = time.time() - time_stamp
 
-    if local_rank != 0:
-        return
-    metrics = {
-        'step': nr_eval,
-        'loss_l1': float(np.mean(loss_l1_list)),
-        'loss_tea': float(np.mean(loss_tea_list)),
-        'loss_distill': float(np.mean(loss_distill_list)),
-        'psnr': float(np.mean(psnr_list)),
-        'psnr_teacher': float(np.mean(psnr_list_teacher)),
-        'eval_time_s': eval_time_interval,
-    }
-    print('eval ' + json.dumps(metrics), flush=True)
-    with open(os.path.join(args.log_dir, 'eval.jsonl'), 'a') as f:
-        f.write(json.dumps(metrics) + '\n')
-    for key in ('loss_l1', 'psnr', 'psnr_teacher'):
-        writer_val.add_scalar(key, metrics[key], nr_eval)
-        
-if __name__ == "__main__":    
+def parse_args():
+    root = os.path.dirname(os.path.abspath(__file__))
     parser = argparse.ArgumentParser()
-    parser.add_argument('--epoch', default=300, type=int)
-    parser.add_argument('--batch_size', default=16, type=int, help='minibatch size')
-    parser.add_argument('--data_root', default=os.environ.get('RIFE_DATA_ROOT'), help='Vimeo90K triplet root (default: $RIFE_DATA_ROOT)')
-    parser.add_argument('--log_dir', default='train_log', help='checkpoints, tensorboard and eval.jsonl')
+    parser.add_argument('--epoch', default=150, type=int)
+    parser.add_argument(
+        '--batch_size',
+        default=8,
+        type=int,
+        help='per GPU; each batch is trained together with its mirror (2x)',
+    )
+    parser.add_argument(
+        '--datasets', default='vimeo_triplet', help='name[:weight],... (see dataset.py)'
+    )
+    parser.add_argument(
+        '--train_root', default=os.environ.get('RIFE_TRAIN_ROOT'), help='default: $RIFE_TRAIN_ROOT'
+    )
+    parser.add_argument(
+        '--dataset_policies', default=os.path.join(root, 'configs', 'datasets.toml')
+    )
+    parser.add_argument('--recipe', default=os.path.join(root, 'configs', 'recipe_v4.25.toml'))
+    parser.add_argument(
+        '--init_weights', default=None, help='released flownet.pkl to start from (student and EMA)'
+    )
+    parser.add_argument(
+        '--log_dir', default='train_log', help='checkpoints, tensorboard, eval.jsonl'
+    )
     parser.add_argument('--num_workers', default=8, type=int)
-    parser.add_argument('--eval_interval', default=5, type=int, help='evaluate every N epochs')
-    parser.add_argument('--stop_at', default=0, type=float,
-                        help='unix time: exit 0 at the last epoch boundary before this (0 = never)')
-    parser.add_argument('--mixed_precision', default='no', choices=['no', 'fp16'],
-                        help='no = upstream fp32; fp16 = autocast + GradScaler (changes numerics)')
-    # Defaults are the upstream code; the paper (arXiv v12, Sec. 3.4) states lr 1e-4 -> 1e-5
-    # without warmup, weight decay 1e-4 and the whole train list.
-    parser.add_argument('--lr_max', default=3e-4, type=float, help='LR after warmup (for 4 GPUs)')
-    parser.add_argument('--lr_min', default=3e-6, type=float, help='LR at the last step (for 4 GPUs)')
-    parser.add_argument('--warmup_steps', default=2000, type=int, help='linear LR warmup steps')
-    parser.add_argument('--weight_decay', default=1e-3, type=float, help='AdamW weight decay')
-    parser.add_argument('--full_trainlist', action='store_true',
-                        help='train on all of tri_trainlist.txt; validation still reads its last 5%%, '
-                             'which then overlaps training')
+    parser.add_argument('--eval_interval', default=1, type=int, help='evaluate every N epochs')
+    parser.add_argument(
+        '--val_size',
+        default=[256, 384],
+        nargs=2,
+        type=int,
+        metavar=('H', 'W'),
+        help='centre crop of held-out frames; multiples of 4 x the largest pyramid scale '
+        '(128 for 4.25.lite)',
+    )
+    parser.add_argument('--val_batch_size', default=16, type=int)
+    parser.add_argument('--log_interval', default=50, type=int, help='steps between train log rows')
+    parser.add_argument('--seed', default=1234, type=int)
+    parser.add_argument(
+        '--stop_at',
+        default=0,
+        type=float,
+        help='unix time: exit 0 at the last epoch boundary before this (0 = never)',
+    )
+    parser.add_argument('--lr_peak', default=None, type=float, help='default: recipe optim.lr_peak')
+    parser.add_argument(
+        '--warmup_steps', default=None, type=int, help='default: recipe optim.warmup_steps'
+    )
     args = parser.parse_args()
-    if args.data_root is None:
-        parser.error('--data_root or RIFE_DATA_ROOT is required')
+    if args.train_root is None:
+        parser.error('--train_root or RIFE_TRAIN_ROOT is required')
+    return args
+
+
+if __name__ == '__main__':
+    args = parse_args()
+    recipe = load_recipe(args.recipe)
+    multiple = 4 * max(
+        max(recipe['student_scale']['default']),
+        *(max(sc) for _, sc in recipe['student_scale']['alternatives']),
+    )
+    if any(v % multiple for v in args.val_size):
+        raise SystemExit(
+            f'--val_size {args.val_size} must be multiples of {multiple} for this recipe'
+        )
+    args.lr_peak = recipe['optim']['lr_peak'] if args.lr_peak is None else args.lr_peak
+    args.warmup_steps = (
+        recipe['optim']['warmup_steps'] if args.warmup_steps is None else args.warmup_steps
+    )
     # Accelerate reads the torchrun rank layout and creates the process group.
-    accelerator = Accelerator(mixed_precision=args.mixed_precision)
-    device = accelerator.device
-    args.local_rank = accelerator.local_process_index
-    args.world_size = accelerator.num_processes
-    if args.world_size != int(os.environ.get('WORLD_SIZE', '1')):
-        raise SystemExit(f"Accelerate sees {args.world_size} processes, torchrun started "
-                         f"{os.environ.get('WORLD_SIZE')}: {accelerator.state.distributed_type}")
+    accelerator = Accelerator()
+    if accelerator.num_processes != int(os.environ.get('WORLD_SIZE', '1')):
+        raise SystemExit(
+            f'Accelerate sees {accelerator.num_processes} processes, torchrun started '
+            f'{os.environ.get("WORLD_SIZE")}: {accelerator.state.distributed_type}'
+        )
     os.makedirs(args.log_dir, exist_ok=True)
-    seed = 1234
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
     torch.backends.cudnn.benchmark = True
-    model = Model(accelerator=accelerator, weight_decay=args.weight_decay)
-    train(model, accelerator)
+    model = Model(recipe, accelerator)
+    train(model, accelerator, recipe)
     accelerator.end_training()

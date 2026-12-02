@@ -1,0 +1,14 @@
+# Practical-RIFE 4.25.lite: recipe_v4.25.toml with the released lite architecture and pyramid.
+# The author published only the full 4.25 training code. From the release folders:
+#   - block4 width 24 instead of 32 (IFNet_HDv3.py of 4.25.lite vs 4.25; weights load strictly);
+#   - lite inference runs the pyramid [32, 16, 8, 4, 1] (RIFE_HDv3.py), the full model [16, 8, 4, 2, 1].
+# Not published: the lite training schedule. The random pyramids below are the full recipe's
+# alternatives with every scale doubled, so that default and alternatives keep the same ratios.
+base = "recipe_v4.25.toml"
+
+[arch]
+widths = [192, 128, 96, 64, 24]
+
+[student_scale]
+default = [32, 16, 8, 4, 1]
+alternatives = [[0.3, [16, 8, 4, 4, 1]], [0.3, [8, 8, 4, 4, 1]]]

@@ -1,111 +1,217 @@
+"""Training / validation reader for the Practical-RIFE v4.25 recipe.
+
+Layout: `$RIFE_TRAIN_ROOT/<dataset>/<seq>/<00000>.<ext>` with one `index.jsonl` per dataset, one
+JSON object per sequence:
+    {"seq": "<relative dir>", "n": <frames>, "ext": "jpg"|"png", "h": H, "w": W,
+     "fps": <float|null>, "split": "train"|"val"}
+Sampling policy per dataset lives in configs/datasets.toml. Frames are decoded with cv2, so the
+network sees BGR in [0, 255] (scaled to [0, 1] on the GPU), as in the author's training code.
+"""
+
+import json
 import os
-import cv2
-import ast
-import torch
-import numpy as np
 import random
-from torch.utils.data import DataLoader, Dataset
+import tomllib
+
+import cv2
+import numpy as np
+import torch
+from torch.utils.data import Dataset, Sampler
 
 cv2.setNumThreads(1)
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-class VimeoDataset(Dataset):
-    def __init__(self, dataset_name, data_root, batch_size=32, full_trainlist=False):
-        self.batch_size = batch_size
-        self.full_trainlist = full_trainlist
-        self.dataset_name = dataset_name
-        self.h = 256
-        self.w = 448
-        self.data_root = data_root
-        self.image_root = os.path.join(self.data_root, 'sequences')
-        train_fn = os.path.join(self.data_root, 'tri_trainlist.txt')
-        test_fn = os.path.join(self.data_root, 'tri_testlist.txt')
-        # The official tri_testlist.txt ends with an empty line; drop blank entries.
-        with open(train_fn, 'r') as f:
-            self.trainlist = [s for s in f.read().splitlines() if s.strip()]
-        with open(test_fn, 'r') as f:
-            self.testlist = [s for s in f.read().splitlines() if s.strip()]
-        self.load_data()
+INTERP = {'cubic': cv2.INTER_CUBIC, 'linear': cv2.INTER_LINEAR}
+
+
+def parse_mix(spec):
+    """'vimeo_triplet:1,atd12k:2' -> {'vimeo_triplet': 1.0, 'atd12k': 2.0} (weight defaults to 1)."""
+    mix = {}
+    for item in spec.split(','):
+        name, _, weight = item.strip().partition(':')
+        if name in mix:
+            raise ValueError(f'dataset {name} listed twice')
+        mix[name] = float(weight) if weight else 1.0
+    return mix
+
+
+def read_index(root, name):
+    path = os.path.join(root, name, 'index.jsonl')
+    with open(path) as f:
+        rows = [json.loads(line) for line in f if line.strip()]
+    for row in rows:
+        if row['split'] not in ('train', 'val'):
+            raise ValueError(f'{path}: bad split {row["split"]!r} in {row["seq"]}')
+        if row['ext'] not in ('jpg', 'png'):
+            raise ValueError(f'{path}: bad ext {row["ext"]!r} in {row["seq"]}')
+    return rows
+
+
+class FrameDataset(Dataset):
+    """`split='train'`: augmented crops; `split='val'`: deterministic centre crop of val_size."""
+
+    def __init__(self, root, mix, split, policies_path, val_size=(256, 448)):
+        with open(policies_path, 'rb') as f:
+            policies = tomllib.load(f)
+        self.defaults = policies['defaults']
+        self.split = split
+        self.root = root
+        self.val_size = tuple(val_size)
+        self.names = list(mix)
+        self.policies, self.entries, self.dataset_of = [], [], []
+        for ds_id, name in enumerate(self.names):
+            if name not in policies:
+                raise ValueError(f'no section [{name}] in {policies_path}')
+            policy = {**self.defaults, **policies[name]}
+            self.policies.append(policy)
+            rows = [r for r in read_index(root, name) if r['split'] == split]
+            if not rows:
+                raise ValueError(f'dataset {name} has no {split} sequences')
+            for row in rows:
+                if row['n'] < min(3, policy['window']):
+                    raise ValueError(
+                        f'{name}/{row["seq"]}: needs at least 3 frames, has {row["n"]}'
+                    )
+                self.entries.append((ds_id, row))
+                self.dataset_of.append(ds_id)
 
     def __len__(self):
-        return len(self.meta_data)
+        return len(self.entries)
 
-    def load_data(self):
-        cnt = int(len(self.trainlist) * 0.95)
-        if self.dataset_name == 'train':
-            self.meta_data = self.trainlist if self.full_trainlist else self.trainlist[:cnt]
-        elif self.dataset_name == 'test':
-            self.meta_data = self.testlist
+    def read_frame(self, ds_id, row, k):
+        path = os.path.join(self.root, self.names[ds_id], row['seq'], f'{k:05d}.{row["ext"]}')
+        img = cv2.imread(path)
+        if img is None:
+            raise FileNotFoundError(path)
+        return img
+
+    def choose_frames(self, policy, n, training):
+        """Three frame numbers (img0, gt, img1) and the timestep of gt."""
+        window = min(policy['window'], n)
+        start = random.randint(0, n - window) if training else (n - window) // 2
+        if window == 3:
+            ind = [0, 1, 2]
+        elif training:
+            while True:
+                ind = sorted(
+                    random.choices(range(window), k=3)
+                    if policy['allow_repeat']
+                    else random.sample(range(window), 3)
+                )
+                if ind[0] != ind[2]:
+                    break
         else:
-            self.meta_data = self.trainlist[cnt:]
-           
-    def crop(self, img0, gt, img1, h, w):
-        ih, iw, _ = img0.shape
-        x = np.random.randint(0, ih - h + 1)
-        y = np.random.randint(0, iw - w + 1)
-        img0 = img0[x:x+h, y:y+w, :]
-        img1 = img1[x:x+h, y:y+w, :]
-        gt = gt[x:x+h, y:y+w, :]
-        return img0, gt, img1
+            ind = [0, window // 2, window - 1]
+        return [start + i for i in ind], (ind[1] - ind[0]) / (ind[2] - ind[0])
 
-    def getimg(self, index):
-        imgpath = os.path.join(self.image_root, self.meta_data[index])
-        imgpaths = [imgpath + '/im1.png', imgpath + '/im2.png', imgpath + '/im3.png']
+    def resize(self, policy, imgs):
+        p = random.uniform(0, 1)
+        acc = 0.0
+        for rule in policy.get('resize', []):
+            acc += rule['p']
+            if p < acc:
+                if 'scale' in rule:
+                    f = random.choice(rule['scale'])
+                    h, w = imgs[0].shape[:2]
+                    size = (int(w * f), int(h * f))
+                else:
+                    size = tuple(rule['size'])
+                return [cv2.resize(im, size, interpolation=INTERP[policy['interp']]) for im in imgs]
+        return imgs
 
-        # Load images
-        img0 = cv2.imread(imgpaths[0])
-        gt = cv2.imread(imgpaths[1])
-        img1 = cv2.imread(imgpaths[2])
-        timestep = 0.5
+    def crop(self, imgs, h, w):
+        ih, iw = imgs[0].shape[:2]
+        x = random.randint(0, ih - h)
+        y = random.randint(0, iw - w)
+        return [im[x : x + h, y : y + w] for im in imgs]
+
+    def mirror_to(self, imgs, h, w):
+        """Stack mirrored copies until the frame is at least h x w (and below mirror_pad_below)."""
+        out = []
+        for im in imgs:
+            while im.shape[0] < h:
+                im = np.concatenate((im, im[:, ::-1]), 0)
+            while im.shape[1] < w:
+                im = np.concatenate((im, im[::-1]), 1)
+            out.append(im)
+        return out
+
+    def train_sample(self, index):
+        crop = self.defaults['crop']
+        for _ in range(len(self.entries)):
+            ds_id, row = self.entries[index]
+            policy = self.policies[ds_id]
+            frames, timestep = self.choose_frames(policy, row['n'], True)
+            imgs = [self.read_frame(ds_id, row, k) for k in frames]
+            imgs = self.resize(policy, imgs)
+            if imgs[0].shape[0] < policy['mirror_pad_below']:
+                imgs = self.mirror_to(imgs, policy['mirror_pad_below'], 0)
+            imgs = self.mirror_to(imgs, crop, crop)
+            diff = np.abs(imgs[0].astype(np.int16) - imgs[2]).mean() / 255.0
+            if diff >= policy['min_mean_diff']:
+                break
+            index = (index + 1) % len(self.entries)
+        else:
+            raise RuntimeError('every sequence is static')
+        img0, gt, img1 = self.crop(imgs, crop, crop)
+        if random.uniform(0, 1) < 0.5:
+            img0, gt, img1 = img0[::-1], gt[::-1], img1[::-1]
+        if random.uniform(0, 1) < 0.5:
+            img0, gt, img1 = img0[:, ::-1], gt[:, ::-1], img1[:, ::-1]
+        if random.uniform(0, 1) < 0.5:
+            img0, img1 = img1, img0
+            timestep = 1 - timestep
         return img0, gt, img1, timestep
-    
-        # RIFEm with Vimeo-Septuplet
-        # imgpaths = [imgpath + '/im1.png', imgpath + '/im2.png', imgpath + '/im3.png', imgpath + '/im4.png', imgpath + '/im5.png', imgpath + '/im6.png', imgpath + '/im7.png']
-        # ind = [0, 1, 2, 3, 4, 5, 6]
-        # random.shuffle(ind)
-        # ind = ind[:3]
-        # ind.sort()
-        # img0 = cv2.imread(imgpaths[ind[0]])
-        # gt = cv2.imread(imgpaths[ind[1]])
-        # img1 = cv2.imread(imgpaths[ind[2]])        
-        # timestep = (ind[1] - ind[0]) * 1.0 / (ind[2] - ind[0] + 1e-6)
-            
-    def __getitem__(self, index):        
-        img0, gt, img1, timestep = self.getimg(index)
-        if self.dataset_name == 'train':
-            img0, gt, img1 = self.crop(img0, gt, img1, 224, 224)
-            if random.uniform(0, 1) < 0.5:
-                img0 = img0[:, :, ::-1]
-                img1 = img1[:, :, ::-1]
-                gt = gt[:, :, ::-1]
-            if random.uniform(0, 1) < 0.5:
-                img0 = img0[::-1]
-                img1 = img1[::-1]
-                gt = gt[::-1]
-            if random.uniform(0, 1) < 0.5:
-                img0 = img0[:, ::-1]
-                img1 = img1[:, ::-1]
-                gt = gt[:, ::-1]
-            if random.uniform(0, 1) < 0.5:
-                tmp = img1
-                img1 = img0
-                img0 = tmp
-                timestep = 1 - timestep
-            # random rotation
-            p = random.uniform(0, 1)
-            if p < 0.25:
-                img0 = cv2.rotate(img0, cv2.ROTATE_90_CLOCKWISE)
-                gt = cv2.rotate(gt, cv2.ROTATE_90_CLOCKWISE)
-                img1 = cv2.rotate(img1, cv2.ROTATE_90_CLOCKWISE)
-            elif p < 0.5:
-                img0 = cv2.rotate(img0, cv2.ROTATE_180)
-                gt = cv2.rotate(gt, cv2.ROTATE_180)
-                img1 = cv2.rotate(img1, cv2.ROTATE_180)
-            elif p < 0.75:
-                img0 = cv2.rotate(img0, cv2.ROTATE_90_COUNTERCLOCKWISE)
-                gt = cv2.rotate(gt, cv2.ROTATE_90_COUNTERCLOCKWISE)
-                img1 = cv2.rotate(img1, cv2.ROTATE_90_COUNTERCLOCKWISE)
-        img0 = torch.from_numpy(img0.copy()).permute(2, 0, 1)
-        img1 = torch.from_numpy(img1.copy()).permute(2, 0, 1)
-        gt = torch.from_numpy(gt.copy()).permute(2, 0, 1)
-        timestep = torch.tensor(timestep).reshape(1, 1, 1)
-        return torch.cat((img0, img1, gt), 0), timestep
+
+    def val_sample(self, index):
+        ds_id, row = self.entries[index]
+        frames, timestep = self.choose_frames(self.policies[ds_id], row['n'], False)
+        h, w = self.val_size
+        imgs = self.mirror_to([self.read_frame(ds_id, row, k) for k in frames], h, w)
+        top, left = (imgs[0].shape[0] - h) // 2, (imgs[0].shape[1] - w) // 2
+        img0, gt, img1 = (im[top : top + h, left : left + w] for im in imgs)
+        return img0, gt, img1, timestep
+
+    def __getitem__(self, index):
+        img0, gt, img1, timestep = (
+            self.train_sample(index) if self.split == 'train' else self.val_sample(index)
+        )
+        img0, img1, gt = (torch.from_numpy(im.copy()).permute(2, 0, 1) for im in (img0, img1, gt))
+        return torch.cat((img0, img1, gt), 0), torch.tensor(timestep, dtype=torch.float32).reshape(
+            1, 1, 1
+        )
+
+
+class MixSampler(Sampler):
+    """Per-epoch sample list of a weighted dataset mix, sharded over ranks.
+
+    Dataset `d` with weight `w` contributes round(w * len(d)) draws per epoch: floor(w) full
+    passes plus a random subset for the fraction. The list depends only on (seed, epoch), so a
+    resumed run sees the same samples as an uninterrupted one.
+    """
+
+    def __init__(self, dataset, weights, rank, world_size, seed):
+        self.dataset_of = np.asarray(dataset.dataset_of)
+        self.weights = [weights[name] for name in dataset.names]
+        self.rank, self.world_size, self.seed, self.epoch = rank, world_size, seed, 0
+        counts = [int((self.dataset_of == d).sum()) for d in range(len(self.weights))]
+        self.total = sum(round(w * c) for w, c in zip(self.weights, counts))
+
+    def set_epoch(self, epoch):
+        self.epoch = epoch
+
+    def __len__(self):
+        return (self.total + self.world_size - 1) // self.world_size
+
+    def __iter__(self):
+        rng = np.random.default_rng((self.seed, self.epoch))
+        parts = []
+        for d, w in enumerate(self.weights):
+            idx = np.flatnonzero(self.dataset_of == d)
+            extra = round(w * len(idx)) - int(w) * len(idx)
+            parts.append(np.tile(idx, int(w)))
+            if extra > 0:
+                parts.append(rng.choice(idx, size=extra, replace=False))
+        order = np.concatenate(parts)
+        rng.shuffle(order)
+        pad = len(self) * self.world_size - len(order)
+        order = np.concatenate((order, order[:pad]))
+        return iter(order[self.rank :: self.world_size].tolist())

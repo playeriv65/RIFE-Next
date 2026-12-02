@@ -1,0 +1,100 @@
+"""Stop-then-resume equals an uninterrupted run (CPU, 2 ranks, gloo, 3 tiny epochs)."""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+import torch
+
+from tests.synthetic import make_root
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TRAIN_ARGS = [
+    '--epoch',
+    '3',
+    '--batch_size',
+    '2',
+    '--num_workers',
+    '0',
+    '--val_size',
+    '64',
+    '64',
+    '--val_batch_size',
+    '2',
+    '--log_interval',
+    '1',
+    '--warmup_steps',
+    '2',
+    '--lr_peak',
+    '1e-4',
+    '--datasets',
+    'vimeo_triplet,seven',
+    '--recipe',
+    os.path.join(ROOT, 'configs', 'recipe_v4.25.toml'),
+]
+
+
+def command(train_root, policies, log_dir):
+    env = os.environ | {
+        'ACCELERATE_USE_CPU': 'true',
+        'OMP_NUM_THREADS': '2',
+        'PYTHONUNBUFFERED': '1',
+        'RIFE_TRAIN_ROOT': train_root,
+    }
+    cmd = [
+        sys.executable,
+        '-m',
+        'torch.distributed.run',
+        '--standalone',
+        '--nproc_per_node=2',
+        os.path.join(ROOT, 'train.py'),
+        '--log_dir',
+        log_dir,
+        '--dataset_policies',
+        policies,
+        *TRAIN_ARGS,
+    ]
+    return cmd, env
+
+
+def rows(path):
+    """Rows by step, last write wins (a killed run may have logged past its last checkpoint)."""
+    drop = {'wall_time', 'eval_time_s', 'data_s', 'step_s'}
+    out = {}
+    with open(path) as f:
+        lines = f.read().splitlines()
+    for line in lines:
+        row = {k: v for k, v in json.loads(line).items() if k not in drop}
+        out[row['step']] = row
+    return out
+
+
+def test_kill_then_resume_equals_uninterrupted(tmp_path):
+    train_root = str(tmp_path / 'data')
+    policies = make_root(train_root)
+    full, part = str(tmp_path / 'full'), str(tmp_path / 'part')
+    cmd, env = command(train_root, policies, full)
+    subprocess.run(cmd, check=True, env=env, cwd=ROOT, stdout=subprocess.DEVNULL)
+
+    cmd, env = command(train_root, policies, part)
+    proc = subprocess.Popen(
+        cmd, env=env, cwd=ROOT, stdout=subprocess.DEVNULL, start_new_session=True
+    )
+    latest = os.path.join(part, 'checkpoints', 'latest')
+    deadline = time.time() + 600
+    while not os.path.exists(latest):
+        assert proc.poll() is None and time.time() < deadline, 'no checkpoint before exit'
+        time.sleep(0.05)
+    os.killpg(proc.pid, signal.SIGKILL)  # crash right after the first epoch boundary
+    assert proc.wait() == -signal.SIGKILL, 'run finished before the kill'
+    assert not os.path.exists(os.path.join(part, 'flownet.pkl.tmp'))
+
+    subprocess.run(cmd, check=True, env=env, cwd=ROOT, stdout=subprocess.DEVNULL)
+    assert rows(os.path.join(part, 'eval.jsonl')) == rows(os.path.join(full, 'eval.jsonl'))
+    assert rows(os.path.join(part, 'train.jsonl')) == rows(os.path.join(full, 'train.jsonl'))
+    a = torch.load(os.path.join(full, 'flownet.pkl'), weights_only=True)
+    b = torch.load(os.path.join(part, 'flownet.pkl'), weights_only=True)
+    assert list(a) == list(b) and all(torch.equal(a[k], b[k]) for k in a)

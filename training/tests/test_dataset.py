@@ -1,0 +1,102 @@
+import json
+import os
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+import torch
+
+from dataset import FrameDataset, MixSampler, parse_mix
+from tests.synthetic import make_root
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+@pytest.fixture(scope='module')
+def root(tmp_path_factory):
+    path = str(tmp_path_factory.mktemp('train_root'))
+    return path, make_root(path)
+
+
+def test_parse_mix():
+    assert parse_mix('a:2,b') == {'a': 2.0, 'b': 1.0}
+    with pytest.raises(ValueError):
+        parse_mix('a,a:2')
+
+
+def test_train_and_val_samples(root):
+    path, policies = root
+    mix = parse_mix('vimeo_triplet,seven:0.5')
+    train = FrameDataset(path, mix, 'train', policies)
+    val = FrameDataset(path, mix, 'val', policies, (64, 64))
+    assert len(train) == 10 + 4 and len(val) == 2 + 2
+    for i in range(len(train)):
+        x, t = train[i]
+        assert x.shape == (9, 64, 64) and x.dtype == torch.uint8 and t.shape == (1, 1, 1)
+        assert 0 <= t.item() <= 1
+    x0, t0 = val[3]
+    x1, t1 = val[3]
+    assert torch.equal(x0, x1) and t0.item() == t1.item() == 0.5
+
+
+def test_triplet_is_ordered_and_reverse_flips_timestep(root):
+    path, policies = root
+    train = FrameDataset(path, parse_mix('vimeo_triplet'), 'train', policies)
+    seen = set()
+    for _ in range(200):
+        _, t = train[0]
+        seen.add(round(t.item(), 3))
+    assert seen == {0.5}  # 1 - 0.5
+
+
+def test_sampler_is_deterministic_and_covers_the_mix(root):
+    path, policies = root
+    mix = parse_mix('vimeo_triplet:1,seven:1.5')
+    train = FrameDataset(path, mix, 'train', policies)
+    shards = [MixSampler(train, mix, r, 2, 5) for r in range(2)]
+    assert len(shards[0]) == len(shards[1]) == 8  # (10 + round(1.5 * 4)) / 2 ranks
+    a = [list(s) for s in shards]
+    for s in shards:
+        s.set_epoch(1)
+    b = [list(s) for s in shards]
+    assert a != b
+    again = MixSampler(train, mix, 0, 2, 5)
+    again.set_epoch(1)
+    assert list(again) == b[0]
+
+
+def test_vimeo_converter(tmp_path):
+    import cv2
+
+    src = tmp_path / 'vimeo'
+    names = [f'00001/{i:04d}' for i in range(1, 21)]
+    for n in names:
+        os.makedirs(src / 'sequences' / n)
+        for k in (1, 2, 3):
+            cv2.imwrite(str(src / 'sequences' / n / f'im{k}.png'), np.zeros((8, 12, 3), np.uint8))
+    (src / 'tri_trainlist.txt').write_text('\n'.join(names) + '\n')
+    out = tmp_path / 'out'
+    subprocess.run(
+        [
+            sys.executable,
+            os.path.join(ROOT, 'scripts', 'make_vimeo_index.py'),
+            '--src',
+            str(src),
+            '--out',
+            str(out),
+        ],
+        check=True,
+    )
+    rows = [json.loads(line) for line in (out / 'index.jsonl').read_text().splitlines()]
+    assert len(rows) == 20 and [r['split'] for r in rows].count('val') == 1
+    assert rows[0] == {
+        'seq': '00001_0001',
+        'n': 3,
+        'ext': 'png',
+        'h': 8,
+        'w': 12,
+        'fps': None,
+        'split': 'train',
+    }
+    assert os.path.islink(out / '00001_0001' / '00002.png')

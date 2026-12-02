@@ -1,0 +1,52 @@
+# Per-dataset sampling policy of the training reader (dataset.py); one section per dataset name
+# used in `--datasets name[:weight],...`. Values follow the author's v4.25 reader.
+#
+#   window        frames per sample window; a window of 3 is (img0, gt, img1) = frames (0, 1, 2),
+#                 a longer window yields 3 sorted frame indices out of it with timestep
+#                 (gt - img0) / (img1 - img0).
+#   allow_repeat  sample the 3 indices with replacement (gt may coincide with an end frame, so the
+#                 timestep can be 0 or 1); otherwise distinct indices.
+#   interp        resize interpolation ("cubic" or "linear").
+#   resize        optional list of {p, scale | size}: one uniform draw picks the first entry whose
+#                 cumulative p exceeds it (no resize otherwise). `scale` = list of factors, one is
+#                 drawn, relative to the native frame; `size` = [width, height].
+#
+# [defaults] apply to every dataset: random `crop` x `crop` window, frames shorter than
+# `mirror_pad_below` get a horizontally mirrored copy stacked below, and a sample whose img0 and
+# img1 differ by less than `min_mean_diff` (mean absolute difference, [0, 1]) is replaced by the
+# next sequence.
+
+[defaults]
+crop = 384
+mirror_pad_below = 448
+min_mean_diff = 0.005
+interp = "linear"
+allow_repeat = false
+
+[vimeo_triplet]
+window = 3
+interp = "cubic"
+resize = [{ p = 0.5, scale = [1.5, 2.0, 2.5, 4.0] }]
+
+[vimeo_septuplet]
+window = 7
+interp = "cubic"
+resize = [{ p = 0.5, scale = [1.5, 2.0, 2.5, 4.0] }]
+
+[atd12k]
+window = 3
+resize = [
+  { p = 0.3, size = [480, 270] },
+  { p = 0.3, size = [960, 540] },
+  { p = 0.2, size = [1440, 810] },
+]
+
+[sportsslomo]
+window = 7
+allow_repeat = true
+resize = [{ p = 0.5, size = [640, 360] }]
+
+[adobe240]
+window = 14
+allow_repeat = true
+resize = [{ p = 0.5, size = [640, 360] }]

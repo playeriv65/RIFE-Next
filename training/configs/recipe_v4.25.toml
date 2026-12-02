@@ -1,0 +1,37 @@
+# Practical-RIFE v4.25 (full) training recipe: the author's RIFE4.25 repo (model.py, Flownet.py,
+# train.py) as published. Its Flownet.py has a last-block width of 32 and its pyramid is
+# [16, 8, 4, 2, 1], i.e. the full 4.25 release; 4.25.lite is configs/recipe_v4.25.lite.toml.
+
+[arch]
+widths = [192, 128, 96, 64, 32]
+teacher_width = 64
+
+[student_scale]
+# Inference-time pyramid is [16, 8, 4, 2, 1]. Training draws one uniform number per step: the first
+# entry whose cumulative probability exceeds it is used, otherwise `default`.
+default = [16, 8, 4, 2, 1]
+alternatives = [[0.3, [8, 4, 2, 2, 1]], [0.3, [4, 4, 2, 2, 1]]]
+# Probability that the student blocks get the time predictor's output instead of the true timestep.
+pred_time_prob = 0.3
+
+[loss]
+l1_decay = 0.8            # multi-scale L1 over the 5 blocks: sum 0.8^(4-i) * L1_i
+l1_weight = 0.1
+teacher_weight = 0.1
+encode_decay = 0.8        # feature L1 (EMA encoder) over the 5 blocks, plus both teachers
+encode_weight = 0.1
+cons_weight = 0.005       # flow consistency to the teachers, inside the flow network
+flow_magnitude_weight = 1e-5
+ssim_weight = 0.1
+ssim_window = 3
+ssim_stride = 3
+vgg_indices = [2, 7, 12, 21, 30]
+vgg_weights = [0.03125, 0.0625, 0.125, 0.25, 1.0]
+
+[optim]
+weight_decay = 1e-2
+grad_clip = 1.0
+ema_tau = 0.001           # EMA of flow network and encoder; the EMA flow network is what is released
+lr_peak = 2e-4
+lr_floor = 1e-7           # lr = lr_peak * schedule + lr_floor
+warmup_steps = 2000
