@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+import tomllib
 
 import numpy as np
 import torch
@@ -315,6 +316,12 @@ def train(model, accelerator, recipe):
 def parse_args():
     root = os.path.dirname(os.path.abspath(__file__))
     parser = argparse.ArgumentParser()
+    parser.add_argument(
+        '--config',
+        default=None,
+        help='TOML run config: top-level keys are the option names below (dashes as '
+        'underscores); explicit command-line options override it',
+    )
     parser.add_argument('--epoch', default=150, type=int)
     parser.add_argument(
         '--batch_size',
@@ -377,6 +384,14 @@ def parse_args():
     parser.add_argument(
         '--warmup_steps', default=None, type=int, help='default: recipe optim.warmup_steps'
     )
+    config_path = parser.parse_known_args()[0].config
+    if config_path is not None:
+        with open(config_path, 'rb') as f:
+            config = tomllib.load(f)
+        unknown = set(config) - {a.dest for a in parser._actions}
+        if unknown:
+            parser.error(f'{config_path}: unknown options {sorted(unknown)}')
+        parser.set_defaults(**config)
     args = parser.parse_args()
     if args.train_root is None:
         parser.error('--train_root or RIFE_TRAIN_ROOT is required')
@@ -406,6 +421,27 @@ if __name__ == '__main__':
             f'{os.environ.get("WORLD_SIZE")}: {accelerator.state.distributed_type}'
         )
     os.makedirs(args.log_dir, exist_ok=True)
+    if accelerator.is_main_process:
+        # Every resolved option and recipe constant of this run (a resume overwrites it with the
+        # same values: TrainState refuses a changed config).
+        commit = subprocess.run(
+            ['git', 'rev-parse', '--short', 'HEAD'],
+            check=False,
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        with open(os.path.join(args.log_dir, 'run_config.json'), 'w') as f:
+            json.dump(
+                {
+                    'args': vars(args),
+                    'recipe': recipe,
+                    'commit': commit,
+                    'world_size': accelerator.num_processes,
+                },
+                f,
+                indent=1,
+            )
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
