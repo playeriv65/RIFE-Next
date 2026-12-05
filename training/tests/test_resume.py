@@ -7,37 +7,33 @@ import subprocess
 import sys
 import time
 
+import pytest
 import torch
 
 from tests.synthetic import make_root
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TRAIN_ARGS = [
-    '--epoch',
-    '3',
-    '--batch_size',
-    '2',
-    '--num_workers',
-    '0',
-    '--val_size',
-    '64',
-    '64',
-    '--val_batch_size',
-    '2',
-    '--log_interval',
-    '1',
-    '--warmup_steps',
-    '2',
-    '--lr_peak',
-    '1e-4',
-    '--datasets',
-    'vimeo_triplet,seven',
-    '--recipe',
-    os.path.join(ROOT, 'configs', 'recipe_v4.25.toml'),
-]
+# (recipe, crop = val size): the full 4.25 graph on 64 px crops, a light candidate with the 4.25.lite pyramid
+# (largest scale 32) on 128 px crops
+CASES = [('recipe_v4.25.toml', 64), ('recipe_light_e3.toml', 128)]
 
 
-def command(train_root, policies, log_dir):
+def train_args(recipe, size):
+    return [
+        '--epoch', '3',
+        '--batch_size', '2',
+        '--num_workers', '0',
+        '--val_size', str(size), str(size),
+        '--val_batch_size', '2',
+        '--log_interval', '1',
+        '--warmup_steps', '2',
+        '--lr_peak', '1e-4',
+        '--datasets', 'vimeo_triplet,seven',
+        '--recipe', os.path.join(ROOT, 'configs', recipe),
+    ]  # fmt: skip
+
+
+def command(train_root, policies, log_dir, recipe, size):
     env = os.environ | {
         'ACCELERATE_USE_CPU': 'true',
         'OMP_NUM_THREADS': '2',
@@ -55,7 +51,7 @@ def command(train_root, policies, log_dir):
         log_dir,
         '--dataset_policies',
         policies,
-        *TRAIN_ARGS,
+        *train_args(recipe, size),
     ]
     return cmd, env
 
@@ -72,14 +68,15 @@ def rows(path):
     return out
 
 
-def test_kill_then_resume_equals_uninterrupted(tmp_path):
+@pytest.mark.parametrize(('recipe', 'size'), CASES)
+def test_kill_then_resume_equals_uninterrupted(tmp_path, recipe, size):
     train_root = str(tmp_path / 'data')
-    policies = make_root(train_root)
+    policies = make_root(train_root, crop=size)
     full, part = str(tmp_path / 'full'), str(tmp_path / 'part')
-    cmd, env = command(train_root, policies, full)
+    cmd, env = command(train_root, policies, full, recipe, size)
     subprocess.run(cmd, check=True, env=env, cwd=ROOT, stdout=subprocess.DEVNULL)
 
-    cmd, env = command(train_root, policies, part)
+    cmd, env = command(train_root, policies, part, recipe, size)
     proc = subprocess.Popen(
         cmd, env=env, cwd=ROOT, stdout=subprocess.DEVNULL, start_new_session=True
     )

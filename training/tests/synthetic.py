@@ -48,10 +48,16 @@ def make_dataset(root, name, n_seq, n_frames, val=2, h=80, w=96, seed=0):
         f.writelines(json.dumps(row) + '\n' for row in rows)
 
 
-def make_root(root):
-    make_dataset(root, 'vimeo_triplet', 12, 3)
-    make_dataset(root, 'seven', 6, 7, seed=1)
+def make_root(root, crop=64):
+    """Datasets of frames a little larger than `crop` and a policy file cropping to it."""
+    h, w = crop + 16, crop + 32
+    make_dataset(root, 'vimeo_triplet', 12, 3, h=h, w=w)
+    make_dataset(root, 'seven', 6, 7, h=h, w=w, seed=1)
     policies = os.path.join(root, 'datasets.toml')
     with open(policies, 'w') as f:
-        f.write(POLICIES)
+        f.write(
+            POLICIES.replace('crop = 64', f'crop = {crop}').replace(
+                'mirror_pad_below = 64', f'mirror_pad_below = {crop}'
+            )
+        )
     return policies

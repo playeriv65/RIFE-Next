@@ -104,6 +104,140 @@ class FlownetOutput(NamedTuple):
     loss_time: torch.Tensor  # time predictor loss
 
 
+def make_caltime(feat_channels):
+    """Time predictor: cat(img0, img1, gt, f0, f1) at full resolution -> one scalar per sample."""
+    return nn.Sequential(
+        nn.Conv2d(9 + 2 * feat_channels, 32, 3, 2, 1),
+        nn.LeakyReLU(0.2, True),
+        nn.Conv2d(32, 64, 3, 2, 1),
+        nn.LeakyReLU(0.2, True),
+        nn.Conv2d(64, 64, 3, 1, 1),
+        nn.LeakyReLU(0.2, True),
+        nn.Conv2d(64, 64, 3, 1, 1),
+        nn.LeakyReLU(0.2, True),
+        nn.Conv2d(64, 1, 3, 1, 1),
+        nn.Sigmoid(),
+    )
+
+
+def teacher_in_planes(feat_channels):
+    """Input channels of the gt-guided teacher block: warped img0 / img1 / gt (9), two warped feature
+    maps, timestep, mask, 8 feat, and the 4 flow channels the block concatenates itself."""
+    return 23 + 2 * feat_channels
+
+
+def timestep_maps(x, timestep):
+    """Timestep as a map [B, 1, H, W]: a float is constant, a tensor [B, 1, 1, 1] is per sample."""
+    if not torch.is_tensor(timestep):
+        return (x[:, :1].clone() * 0 + 1) * timestep
+    return timestep.repeat(1, 1, x.shape[2], x.shape[3])
+
+
+def predict_time(caltime, x, f0, f1):
+    return caltime(torch.cat((x, f0, f1), 1)).mean(3, True).mean(2, True)
+
+
+def finish_cascade(
+    teacher,
+    cons_weight,
+    warp_fn,
+    img0,
+    img1,
+    gt,
+    timestep,
+    timestep_label,
+    pred_time,
+    flow_list,
+    mask_list,
+    feat_list,
+    warped,
+    warped_feats,
+    last_feat,
+):
+    """Everything after the student blocks (author's Flownet.py), shared by the full graph and the
+    light candidates: confidence-weighted teacher, gt-guided teacher block, per-block blended frames,
+    flow consistency and time predictor losses.
+
+    `flow_list[i]` = accumulated flow after block i, `mask_list[i]` its mask logits, `feat_list[i]`
+    its first feat channel, all at full resolution; `warped[i]` = (img0, img1) warped by block i's
+    flow; `warped_feats` = (f0, f1) warped by the last flow at full resolution; `last_feat` = the last
+    block's 8 feat channels. Without gt (inference, `gt.shape[1] == 0`) only the blended frames form.
+    """
+    has_gt = gt.shape[1] == 3
+    n = len(flow_list)
+    flow_list_teacher = []
+    teacher_list = []
+    conf = torch.clamp(torch.cat(feat_list, 1), 0.1, 1)
+    conf = conf / (conf.sum(1, True) + 1e-3)
+    if has_gt:
+        flow = flow_list[-1]
+        mask = mask_list[-1]
+        warped_img0, warped_img1 = warped[-1]
+        warped_f0, warped_f1 = warped_feats
+        flow_teacher = 0
+        mask_teacher = 0
+        for i in range(n):
+            flow_teacher += conf[:, i : i + 1] * flow_list[i]
+            mask_teacher += conf[:, i : i + 1] * mask_list[i]
+        warped_img0_teacher = warp_fn(img0, flow_teacher[:, :2])
+        warped_img1_teacher = warp_fn(img1, flow_teacher[:, 2:4])
+        mask_teacher = torch.sigmoid(mask_teacher)
+        merged_teacher = warped_img0_teacher * mask_teacher + warped_img1_teacher * (
+            1 - mask_teacher
+        )
+        flow_list_teacher.append(flow_teacher)
+
+        # Second teacher: refines the student's last flow with access to gt.
+        flow_d, mask_teacher2, _ = teacher(
+            torch.cat(
+                (warped_img0, warped_img1, gt, warped_f0, warped_f1, timestep, mask, last_feat), 1
+            ),
+            flow,
+            scale=2,
+        )
+        flow_teacher2 = flow + flow_d
+        mask_teacher2 = torch.sigmoid(mask_teacher2)
+        warped_img0_teacher = warp_fn(img0, flow_teacher2[:, :2])
+        warped_img1_teacher = warp_fn(img1, flow_teacher2[:, 2:4])
+        merged_teacher2 = warped_img0_teacher * mask_teacher2 + warped_img1_teacher * (
+            1 - mask_teacher2
+        )
+        teacher_list.append(merged_teacher)
+        teacher_list.append(merged_teacher2)
+
+    merged = []
+    mask_out = []
+    loss_cons = 0
+    for i in range(n):
+        mask_out.append(torch.sigmoid(mask_list[i]))
+        merged.append(warped[i][0] * mask_out[i] + warped[i][1] * (1 - mask_out[i]))
+        if has_gt:
+            loss_mask = (
+                ((merged[i] - gt).abs().mean(1, True) > (merged_teacher - gt).abs().mean(1, True))
+                .float()
+                .detach()
+            )
+            loss_cons += (
+                ((flow_teacher.detach() - flow_list[i]) ** 2).sum(1, True) ** 0.5 * loss_mask
+            ).mean() * cons_weight
+            loss_mask = (
+                ((merged[i] - gt).abs().mean(1, True) > (merged_teacher2 - gt).abs().mean(1, True))
+                .float()
+                .detach()
+            )
+            loss_cons += (
+                ((flow_teacher2.detach() - flow_list[i]) ** 2).sum(1, True) ** 0.5 * loss_mask
+            ).mean() * cons_weight
+
+    loss_time = loss_cons * 0
+    if has_gt:
+        timestep_label = timestep_label.mean(3, True).mean(2, True)
+        loss_time = (((pred_time - timestep_label) ** 2) * (timestep_label != 0.5).float()).mean()
+    return FlownetOutput(
+        flow_list, mask_out[-1], merged, teacher_list, flow_list_teacher, loss_cons, loss_time
+    )
+
+
 class FlownetCas(nn.Module):
     def __init__(self, widths=(192, 128, 96, 64, 24), teacher_width=64, cons_weight=0.005):
         super().__init__()
@@ -114,19 +248,8 @@ class FlownetCas(nn.Module):
         self.block3 = Flownet(8 + 4 + 8 + 8, c=widths[3])
         self.block4 = Flownet(8 + 4 + 8 + 8, c=widths[4])
         self.encode = Head()
-        self.teacher = Flownet(8 + 4 + 8 + 3 + 8, c=teacher_width)
-        self.caltime = nn.Sequential(
-            nn.Conv2d(8 + 9, 32, 3, 2, 1),
-            nn.LeakyReLU(0.2, True),
-            nn.Conv2d(32, 64, 3, 2, 1),
-            nn.LeakyReLU(0.2, True),
-            nn.Conv2d(64, 64, 3, 1, 1),
-            nn.LeakyReLU(0.2, True),
-            nn.Conv2d(64, 64, 3, 1, 1),
-            nn.LeakyReLU(0.2, True),
-            nn.Conv2d(64, 1, 3, 1, 1),
-            nn.Sigmoid(),
-        )
+        self.teacher = Flownet(teacher_in_planes(4), c=teacher_width)
+        self.caltime = make_caltime(4)
 
     def forward(self, x, timestep=0.5, scale=(16, 8, 4, 2, 1), use_pred_time=False):
         """x = cat(img0, img1[, gt]). With gt the teachers and time predictor run (training and
@@ -137,27 +260,21 @@ class FlownetCas(nn.Module):
         f0 = self.encode(img0)
         f1 = self.encode(img1)
 
-        if not torch.is_tensor(timestep):
-            timestep = (x[:, :1].clone() * 0 + 1) * timestep
-        else:
-            timestep = timestep.repeat(1, 1, img0.shape[2], img0.shape[3])
+        timestep = timestep_maps(x, timestep)
         timestep_label = timestep.clone()
         gt = x[:, 6:]
-        has_gt = gt.shape[1] == 3
-        if has_gt:
-            pred_time = self.caltime(torch.cat((x, f0, f1), 1)).mean(3, True).mean(2, True)
+        pred_time = None
+        if gt.shape[1] == 3:
+            pred_time = predict_time(self.caltime, x, f0, f1)
             if use_pred_time:
                 timestep = pred_time.repeat(1, 1, img0.shape[2], img0.shape[3])
         flow_list = []
-        merged = []
-        flow_list_teacher = []
         mask_list = []
         feat_list = []
-        teacher_list = []
+        warped = []
         warped_img0 = img0
         warped_img1 = img1
         flow = mask = feat = warped_f0 = warped_f1 = None
-        loss_cons = 0
         stu = [self.block0, self.block1, self.block2, self.block3, self.block4]
         for i in range(5):
             if flow is not None:
@@ -180,75 +297,21 @@ class FlownetCas(nn.Module):
             warped_img1 = warp(img1, flow[:, 2:4])
             warped_f0 = warp(f0, flow[:, :2])
             warped_f1 = warp(f1, flow[:, 2:4])
-            merged.append((warped_img0, warped_img1))
-        conf = torch.clamp(torch.cat(feat_list, 1), 0.1, 1)
-        conf = conf / (conf.sum(1, True) + 1e-3)
-        if has_gt:
-            flow_teacher = 0
-            mask_teacher = 0
-            for i in range(5):
-                flow_teacher += conf[:, i : i + 1] * flow_list[i]
-                mask_teacher += conf[:, i : i + 1] * mask_list[i]
-            warped_img0_teacher = warp(img0, flow_teacher[:, :2])
-            warped_img1_teacher = warp(img1, flow_teacher[:, 2:4])
-            mask_teacher = torch.sigmoid(mask_teacher)
-            merged_teacher = warped_img0_teacher * mask_teacher + warped_img1_teacher * (
-                1 - mask_teacher
-            )
-            flow_list_teacher.append(flow_teacher)
-
-            # Second teacher: refines the student's last flow with access to gt.
-            flow_d, mask_teacher2, _ = self.teacher(
-                torch.cat(
-                    (warped_img0, warped_img1, gt, warped_f0, warped_f1, timestep, mask, feat), 1
-                ),
-                flow,
-                scale=2,
-            )
-            flow_teacher2 = flow + flow_d
-            mask_teacher2 = torch.sigmoid(mask_teacher2)
-            warped_img0_teacher = warp(img0, flow_teacher2[:, :2])
-            warped_img1_teacher = warp(img1, flow_teacher2[:, 2:4])
-            merged_teacher2 = warped_img0_teacher * mask_teacher2 + warped_img1_teacher * (
-                1 - mask_teacher2
-            )
-
-            teacher_list.append(merged_teacher)
-            teacher_list.append(merged_teacher2)
-
-        for i in range(5):
-            mask_list[i] = torch.sigmoid(mask_list[i])
-            merged[i] = merged[i][0] * mask_list[i] + merged[i][1] * (1 - mask_list[i])
-            if has_gt:
-                loss_mask = (
-                    (
-                        (merged[i] - gt).abs().mean(1, True)
-                        > (merged_teacher - gt).abs().mean(1, True)
-                    )
-                    .float()
-                    .detach()
-                )
-                loss_cons += (
-                    ((flow_teacher.detach() - flow_list[i]) ** 2).sum(1, True) ** 0.5 * loss_mask
-                ).mean() * self.cons_weight
-                loss_mask = (
-                    (
-                        (merged[i] - gt).abs().mean(1, True)
-                        > (merged_teacher2 - gt).abs().mean(1, True)
-                    )
-                    .float()
-                    .detach()
-                )
-                loss_cons += (
-                    ((flow_teacher2.detach() - flow_list[i]) ** 2).sum(1, True) ** 0.5 * loss_mask
-                ).mean() * self.cons_weight
-
-        loss_time = loss_cons * 0
-        if has_gt:
-            timestep_label = timestep_label.mean(3, True).mean(2, True)
-            loss_time = (
-                ((pred_time - timestep_label) ** 2) * (timestep_label != 0.5).float()
-            ).mean()
-        return FlownetOutput(
-            flow_list, mask_list[4], merged, teacher_list, flow_list_teacher, loss_cons, loss_time
+            warped.append((warped_img0, warped_img1))
+        return finish_cascade(
+            self.teacher,
+            self.cons_weight,
+            warp,
+            img0,
+            img1,
+            gt,
+            timestep,
+            timestep_label,
+            pred_time,
+            flow_list,
+            mask_list,
+            feat_list,
+            warped,
+            (warped_f0, warped_f1),
+            feat,
         )

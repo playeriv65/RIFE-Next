@@ -117,6 +117,8 @@ def launch_proxy(epoch, step, previous):
         str(args.proxy_gpu),
         '--meta',
         json.dumps({'epoch': epoch, 'step': step}),
+        '--recipe',
+        args.recipe,
     ]
     if args.proxy_numa is not None:
         cmd += ['--numa', str(args.proxy_numa)]

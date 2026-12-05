@@ -6,7 +6,7 @@ import numpy as np
 import torch
 from torch.optim import AdamW
 
-from model.flownet import FlownetCas, Head
+from model.factory import build_encoder, build_flownet
 from model.ssim import SSIM
 from model.vgg import VGGPerceptualLoss
 
@@ -21,14 +21,6 @@ def soft_update(target, source, tau):
 def hard_update(target, source):
     for target_param, param in zip(target.parameters(), source.parameters()):
         target_param.data.copy_(param.data)
-
-
-def build_flownet(recipe):
-    return FlownetCas(
-        widths=recipe['arch']['widths'],
-        teacher_width=recipe['arch']['teacher_width'],
-        cons_weight=recipe['loss']['cons_weight'],
-    )
 
 
 def read_weights(path):
@@ -52,7 +44,7 @@ class Model:
         optimizer = AdamW(flownet_update.parameters(), lr=1e-6, weight_decay=opt['weight_decay'])
         self.flownet_update, self.optimG = accelerator.prepare(flownet_update, optimizer)
         self.flownet = build_flownet(recipe).to(self.device)
-        self.encode_target = Head().to(self.device)
+        self.encode_target = build_encoder(recipe).to(self.device)
         for module in (self.flownet, self.encode_target):
             module.requires_grad_(False)
         self.ss = SSIM(loss['ssim_window'], loss['ssim_stride']).to(self.device)
@@ -84,8 +76,8 @@ class Model:
         loss = 0
         X = self.encode_target(X, True)
         Y = self.encode_target(Y, True)
-        for i in range(4):
-            loss += (X[i] - Y[i].detach()).abs().mean()
+        for x, y in zip(X, Y):
+            loss += (x - y.detach()).abs().mean()
         return loss
 
     def losses(self, out, gt):
