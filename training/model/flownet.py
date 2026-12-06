@@ -104,6 +104,11 @@ class FlownetOutput(NamedTuple):
     loss_time: torch.Tensor  # time predictor loss
 
 
+EPE_EPS = (
+    1e-6  # added under the square root of the squared flow error: d sqrt(x) / dx is infinite at 0
+)
+
+
 def make_caltime(feat_channels):
     """Time predictor: cat(img0, img1, gt, f0, f1) at full resolution -> one scalar per sample."""
     return nn.Sequential(
@@ -208,6 +213,13 @@ def finish_cascade(
     merged = []
     mask_out = []
     loss_cons = 0
+    if has_gt:
+        # The students chase the detached teacher flows. A target beyond the frame extent is meaningless (it samples
+        # only the border), so it is clamped to it; the epsilon keeps the gradient of the norm finite where student
+        # and target coincide (both saturated at the bound, or exactly equal).
+        extent = float(max(img0.shape[2:]))
+        target1 = flow_teacher.detach().clamp(-extent, extent)
+        target2 = flow_teacher2.detach().clamp(-extent, extent)
     for i in range(n):
         mask_out.append(torch.sigmoid(mask_list[i]))
         merged.append(warped[i][0] * mask_out[i] + warped[i][1] * (1 - mask_out[i]))
@@ -218,7 +230,7 @@ def finish_cascade(
                 .detach()
             )
             loss_cons += (
-                ((flow_teacher.detach() - flow_list[i]) ** 2).sum(1, True) ** 0.5 * loss_mask
+                ((target1 - flow_list[i]) ** 2).sum(1, True).add(EPE_EPS).sqrt() * loss_mask
             ).mean() * cons_weight
             loss_mask = (
                 ((merged[i] - gt).abs().mean(1, True) > (merged_teacher2 - gt).abs().mean(1, True))
@@ -226,7 +238,7 @@ def finish_cascade(
                 .detach()
             )
             loss_cons += (
-                ((flow_teacher2.detach() - flow_list[i]) ** 2).sum(1, True) ** 0.5 * loss_mask
+                ((target2 - flow_list[i]) ** 2).sum(1, True).add(EPE_EPS).sqrt() * loss_mask
             ).mean() * cons_weight
 
     loss_time = loss_cons * 0
