@@ -159,7 +159,7 @@ class FrameDataset(Dataset):
         if random.uniform(0, 1) < 0.5:
             img0, img1 = img1, img0
             timestep = 1 - timestep
-        return img0, gt, img1, timestep
+        return img0, gt, img1, timestep, [index, *frames]
 
     def val_sample(self, index):
         ds_id, row = self.entries[index]
@@ -168,15 +168,25 @@ class FrameDataset(Dataset):
         imgs = self.mirror_to([self.read_frame(ds_id, row, k) for k in frames], h, w)
         top, left = (imgs[0].shape[0] - h) // 2, (imgs[0].shape[1] - w) // 2
         img0, gt, img1 = (im[top : top + h, left : left + w] for im in imgs)
-        return img0, gt, img1, timestep
+        return img0, gt, img1, timestep, [index, *frames]
 
     def __getitem__(self, index):
-        img0, gt, img1, timestep = (
+        img0, gt, img1, timestep, sample = (
             self.train_sample(index) if self.split == 'train' else self.val_sample(index)
         )
         img0, img1, gt = (torch.from_numpy(im.copy()).permute(2, 0, 1) for im in (img0, img1, gt))
-        return torch.cat((img0, img1, gt), 0), torch.tensor(timestep, dtype=torch.float32).reshape(
-            1, 1, 1
+        return (
+            torch.cat((img0, img1, gt), 0),
+            torch.tensor(timestep, dtype=torch.float32).reshape(1, 1, 1),
+            torch.tensor(sample),
+        )
+
+    def describe(self, sample):
+        """'dataset/sequence frames a,b,c' of one `sample` row [entry index, frame x3] (3rd item of
+        `__getitem__`); the entry index is the one `train_sample` ended on after skipping static ones."""
+        ds_id, row = self.entries[int(sample[0])]
+        return (
+            f'{self.names[ds_id]}/{row["seq"]} frames {",".join(str(int(k)) for k in sample[1:])}'
         )
 
 

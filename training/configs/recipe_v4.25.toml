@@ -21,6 +21,7 @@ teacher_weight = 0.1
 encode_decay = 0.8        # feature L1 (EMA encoder) over the 5 blocks, plus both teachers
 encode_weight = 0.1
 cons_weight = 0.005       # flow consistency to the teachers, inside the flow network
+cons_warmup_steps = 0     # its weight ramps linearly from 0 over this many steps (0 = full from step 0)
 flow_magnitude_weight = 1e-5
 ssim_weight = 0.1
 ssim_window = 3

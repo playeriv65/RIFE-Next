@@ -32,11 +32,12 @@ def test_train_and_val_samples(root):
     val = FrameDataset(path, mix, 'val', policies, (64, 64))
     assert len(train) == 10 + 4 and len(val) == 2 + 2
     for i in range(len(train)):
-        x, t = train[i]
+        x, t, sample = train[i]
+        assert train.describe(sample).count(',') == 2
         assert x.shape == (9, 64, 64) and x.dtype == torch.uint8 and t.shape == (1, 1, 1)
         assert 0 <= t.item() <= 1
-    x0, t0 = val[3]
-    x1, t1 = val[3]
+    x0, t0, _ = val[3]
+    x1, t1, _ = val[3]
     assert torch.equal(x0, x1) and t0.item() == t1.item() == 0.5
 
 
@@ -45,7 +46,7 @@ def test_triplet_is_ordered_and_reverse_flips_timestep(root):
     train = FrameDataset(path, parse_mix('vimeo_triplet'), 'train', policies)
     seen = set()
     for _ in range(200):
-        _, t = train[0]
+        _, t, _ = train[0]
         seen.add(round(t.item(), 3))
     assert seen == {0.5}  # 1 - 0.5
 

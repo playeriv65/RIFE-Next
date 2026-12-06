@@ -50,6 +50,7 @@ class Model:
         self.ss = SSIM(loss['ssim_window'], loss['ssim_stride']).to(self.device)
         self.vgg = VGGPerceptualLoss(loss['vgg_indices'], loss['vgg_weights']).to(self.device)
         self.sync_ema()
+        self.window_stats = None
         accelerator.register_for_checkpointing(self.flownet, self.encode_target)
 
     @property
@@ -80,7 +81,7 @@ class Model:
             loss += (x - y.detach()).abs().mean()
         return loss
 
-    def losses(self, out, gt):
+    def losses(self, out, gt, cons_scale=1.0):
         """All loss terms of one forward with gt (dict of scalar tensors; `total` is what is
         minimised)."""
         cfg = self.recipe['loss']
@@ -93,7 +94,7 @@ class Model:
             (out.teacher_merged[0] - gt).abs().mean() + (out.teacher_merged[1] - gt).abs().mean()
         ) * cfg['teacher_weight']
         loss_cons = (
-            out.loss_cons
+            out.loss_cons * cons_scale
             + ((out.flow_list[-1] ** 2 + 1e-6).sum(1) ** 0.5).mean() * cfg['flow_magnitude_weight']
         )
         loss_encode = 0
@@ -137,7 +138,7 @@ class Model:
                 return scale
         return cfg['default']
 
-    def update(self, imgs, gt, timestep, learning_rate):
+    def update(self, imgs, gt, timestep, learning_rate, cons_scale=1.0):
         """One optimiser step on a batch (imgs = cat(img0, img1), timestep shape [B,1,1,1])."""
         for param_group in self.optimG.param_groups:
             param_group['lr'] = learning_rate
@@ -149,17 +150,42 @@ class Model:
         out = self.flownet_update(
             torch.cat((imgs, gt), 1), timestep, scale=scale, use_pred_time=use_pred_time
         )
-        losses = self.losses(out, gt)
+        losses = self.losses(out, gt, cons_scale)
         self.optimG.zero_grad()
         self.accelerator.backward(losses['total'])
-        self.accelerator.clip_grad_norm_(
+        grad_norm = self.accelerator.clip_grad_norm_(
             self.flownet_update.parameters(), self.recipe['optim']['grad_clip']
         )
-        self.optimG.step()
-        tau = self.recipe['optim']['ema_tau']
-        soft_update(self.encode_target, self.student.encode, tau)
-        soft_update(self.flownet, self.student, tau)
-        return out.merged[-1], {k: v.detach() for k, v in losses.items()}
+        # DDP all-reduces the gradients, so every rank sees the same norm and skips together. A
+        # non-finite gradient would turn the weights and both EMA copies into NaN for good.
+        skipped = ~torch.isfinite(grad_norm)
+        if skipped.item():
+            self.optimG.zero_grad()
+        else:
+            self.optimG.step()
+            tau = self.recipe['optim']['ema_tau']
+            soft_update(self.encode_target, self.student.encode, tau)
+            soft_update(self.flownet, self.student, tau)
+        flow_abs_max = torch.stack([f.detach().abs().max() for f in out.flow_list]).max()
+        self.add_window_stats(grad_norm.detach(), flow_abs_max, skipped)
+        info = {k: v.detach() for k, v in losses.items()}
+        return out.merged[-1], {**info, 'grad_norm': grad_norm.detach(), 'skipped': skipped}
+
+    def add_window_stats(self, grad_norm, flow_abs_max, skipped):
+        """Accumulate max grad norm, max |flow| (pixels, any level) and skipped steps over the steps
+        since the last `take_window_stats`."""
+        new = torch.stack([grad_norm.float(), flow_abs_max.float(), skipped.float()])
+        old = self.window_stats
+        if old is not None:
+            new = torch.stack(
+                [torch.maximum(old[0], new[0]), torch.maximum(old[1], new[1]), old[2] + new[2]]
+            )
+        self.window_stats = new
+
+    def take_window_stats(self):
+        values = self.window_stats.tolist()
+        self.window_stats = None
+        return dict(zip(('grad_norm_max', 'flow_abs_max', 'skipped_window'), values))
 
     @torch.no_grad()
     def evaluate_batch(self, imgs, gt, timestep, scale=None):

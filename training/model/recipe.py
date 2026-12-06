@@ -31,6 +31,12 @@ def plan_length(epoch, steps, step_per_epoch):
     return -(-steps // step_per_epoch), steps
 
 
+def cons_scale(recipe, step):
+    """Factor on the flow consistency loss: linear ramp 0 -> 1 over `loss.cons_warmup_steps` steps."""
+    warmup = recipe['loss']['cons_warmup_steps']
+    return 1.0 if warmup == 0 else min(1.0, step / warmup)
+
+
 def learning_rate(recipe, step, total_steps, lr_peak=None, warmup_steps=None):
     """Linear warmup, then cosine decay of the schedule from 1 to 0; lr = lr_peak * mul + lr_floor."""
     opt = recipe['optim']

@@ -17,7 +17,7 @@ from torch.utils.data import DataLoader, Subset
 from torch.utils.tensorboard import SummaryWriter
 
 from dataset import FrameDataset, MixSampler, parse_mix
-from model.recipe import learning_rate, load_recipe, plan_length
+from model.recipe import cons_scale, learning_rate, load_recipe, plan_length
 from model.trainer import Model
 
 CKPT_DIR = 'checkpoints'
@@ -127,7 +127,7 @@ def launch_proxy(epoch, step, previous):
 
 
 def to_batch(data, device):
-    data_gpu, timestep = data
+    data_gpu, timestep, _ = data
     data_gpu = data_gpu.to(device, non_blocking=True) / 255.0
     return data_gpu[:, :6], data_gpu[:, 6:9], timestep.to(device, non_blocking=True)
 
@@ -252,6 +252,7 @@ def train(model, accelerator, recipe):
         )
     window_start = step_end = time.time()
     data_wait = 0.0
+    skipped_in_a_row = skipped_total = 0
     longest_epoch = 0.0
     proxy = None
     for epoch in range(state.epoch, epochs):
@@ -274,10 +275,27 @@ def train(model, accelerator, recipe):
             gt = torch.cat((gt, gt.flip(-1)), 0)
             timestep = torch.cat((timestep, timestep.flip(-1)), 0)
             lr = learning_rate(recipe, step, total_steps, args.lr_peak, args.warmup_steps)
-            _, info = model.update(imgs, gt, timestep, lr)
+            _, info = model.update(imgs, gt, timestep, lr, cons_scale(recipe, step))
             step += 1
+            if info['skipped'].item():
+                skipped_in_a_row += 1
+                skipped_total += 1
+                print(
+                    f'SKIPPED step {step} rank {accelerator.process_index}: non-finite gradient '
+                    f'(grad_norm {info["grad_norm"].item()}, loss {info["total"].item()}); batch: '
+                    + '; '.join(dataset.describe(s) for s in data[2]),
+                    flush=True,
+                )
+                if skipped_in_a_row >= args.max_skipped_steps:
+                    raise SystemExit(
+                        f'{skipped_in_a_row} consecutive non-finite steps at step {step}: the '
+                        'weights have diverged, resume from the last checkpoint'
+                    )
+            else:
+                skipped_in_a_row = 0
+            window = model.take_window_stats() if step % args.log_interval == 0 else None
             if step % args.log_interval == 0:
-                vals = {k: v.item() for k, v in info.items()}
+                vals = {k: v.item() for k, v in info.items() if k != 'skipped'}
                 now = time.time()
                 s_per_step = (now - window_start) / args.log_interval
                 data_wait_per_step = data_wait / args.log_interval
@@ -293,6 +311,8 @@ def train(model, accelerator, recipe):
                         if torch.cuda.is_available()
                         else 0.0,
                         **vals,
+                        **window,
+                        'skipped_total': skipped_total,
                     }
                     print('train ' + json.dumps(row), flush=True)
                     with open(os.path.join(args.log_dir, 'train.jsonl'), 'a') as f:
@@ -375,6 +395,12 @@ def parse_args():
     )
     parser.add_argument('--val_batch_size', default=16, type=int)
     parser.add_argument('--log_interval', default=50, type=int, help='steps between train log rows')
+    parser.add_argument(
+        '--max_skipped_steps',
+        default=8,
+        type=int,
+        help='stop after this many consecutive steps skipped for a non-finite gradient',
+    )
     parser.add_argument(
         '--proxy_gpu',
         default=None,
