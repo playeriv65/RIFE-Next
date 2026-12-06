@@ -17,7 +17,7 @@ from torch.utils.data import DataLoader, Subset
 from torch.utils.tensorboard import SummaryWriter
 
 from dataset import FrameDataset, MixSampler, parse_mix
-from model.recipe import learning_rate, load_recipe
+from model.recipe import learning_rate, load_recipe, plan_length
 from model.trainer import Model
 
 CKPT_DIR = 'checkpoints'
@@ -196,7 +196,7 @@ def train(model, accelerator, recipe):
         persistent_workers=False,
     )
     step_per_epoch = len(train_data)
-    total_steps = args.epoch * step_per_epoch
+    epochs, total_steps = plan_length(args.epoch, args.steps, step_per_epoch)
     val_mix = parse_mix(args.val_datasets) if args.val_datasets else mix
     dataset_val = FrameDataset(
         args.train_root, val_mix, 'val', args.dataset_policies, args.val_size
@@ -214,7 +214,8 @@ def train(model, accelerator, recipe):
 
     state = TrainState(
         recipe=recipe,
-        epoch_total=args.epoch,
+        epoch_total=epochs,
+        **({'steps': args.steps} if args.steps is not None else {}),
         batch_size=args.batch_size,
         world_size=accelerator.num_processes,
         step_per_epoch=step_per_epoch,
@@ -238,9 +239,9 @@ def train(model, accelerator, recipe):
         if args.init_weights:
             model.load_weights(args.init_weights)
         evaluate(model, val_data, lpips_fn, accelerator, 0, 0, writer)
-    if state.epoch >= args.epoch:
+    if state.epoch >= epochs:
         if main:
-            print(f'training already complete ({args.epoch} epochs)', flush=True)
+            print(f'training already complete ({epochs} epochs)', flush=True)
         return
     step = state.step
     if main:
@@ -253,7 +254,7 @@ def train(model, accelerator, recipe):
     data_wait = 0.0
     longest_epoch = 0.0
     proxy = None
-    for epoch in range(state.epoch, args.epoch):
+    for epoch in range(state.epoch, epochs):
         # The newest checkpoint already holds this point, so stopping here loses nothing.
         if no_time_for_epoch(accelerator, longest_epoch):
             if main:
@@ -300,7 +301,9 @@ def train(model, accelerator, recipe):
                         writer.add_scalar(f'loss/{k}', v, step)
                     writer.add_scalar('learning_rate', lr, step)
             step_end = time.time()
-        if (epoch + 1) % args.eval_interval == 0:
+            if step == total_steps:
+                break
+        if (epoch + 1) % args.eval_interval == 0 or epoch + 1 == epochs:
             evaluate(model, val_data, lpips_fn, accelerator, step, epoch + 1, writer)
         if main:
             model.save_weights(args.log_dir)
@@ -325,6 +328,13 @@ def parse_args():
         'underscores); explicit command-line options override it',
     )
     parser.add_argument('--epoch', default=150, type=int)
+    parser.add_argument(
+        '--steps',
+        default=None,
+        type=int,
+        help='total optimizer steps (LR schedule length and stopping point); epochs are derived '
+        'and the last one is partial, --epoch is then ignored (default: --epoch whole epochs)',
+    )
     parser.add_argument(
         '--batch_size',
         default=8,

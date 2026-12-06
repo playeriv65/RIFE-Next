@@ -10,6 +10,7 @@ import time
 import pytest
 import torch
 
+from model.recipe import learning_rate, load_recipe
 from tests.synthetic import make_root
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -95,3 +96,24 @@ def test_kill_then_resume_equals_uninterrupted(tmp_path, recipe, size):
     a = torch.load(os.path.join(full, 'flownet.pkl'), weights_only=True)
     b = torch.load(os.path.join(part, 'flownet.pkl'), weights_only=True)
     assert list(a) == list(b) and all(torch.equal(a[k], b[k]) for k in a)
+
+
+def test_steps_option_fixes_total_steps(tmp_path):
+    """--steps N stops after exactly N optimizer steps (last epoch partial) and evaluates there."""
+    recipe, size = CASES[0]
+    train_root = str(tmp_path / 'data')
+    policies = make_root(train_root, crop=size)
+    log_dir = str(tmp_path / 'run')
+    cmd, env = command(train_root, policies, log_dir, recipe, size)
+    steps = 5
+    subprocess.run(
+        [*cmd, '--steps', str(steps)], check=True, env=env, cwd=ROOT, stdout=subprocess.DEVNULL
+    )
+    train = rows(os.path.join(log_dir, 'train.jsonl'))
+    evals = rows(os.path.join(log_dir, 'eval.jsonl'))
+    assert max(train) == steps
+    last = train[steps]['epoch']
+    assert last >= 1, 'synthetic epoch too long for a partial last epoch'
+    assert max(e['epoch'] for e in evals.values()) == last + 1
+    recipe_dict = load_recipe(os.path.join(ROOT, 'configs', recipe))
+    assert train[steps]['lr'] == learning_rate(recipe_dict, steps - 1, steps, 1e-4, 2)

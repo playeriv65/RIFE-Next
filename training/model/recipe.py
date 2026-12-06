@@ -20,6 +20,17 @@ def load_recipe(path):
     return recipe
 
 
+def plan_length(epoch, steps, step_per_epoch):
+    """(epochs to run, total optimizer steps) for the schedule and the stopping point.
+
+    Without `steps` the run is `epoch` whole epochs. With `steps` it is exactly that many optimizer
+    steps: epochs = ceil(steps / step_per_epoch) and the last epoch is partial.
+    """
+    if steps is None:
+        return epoch, epoch * step_per_epoch
+    return -(-steps // step_per_epoch), steps
+
+
 def learning_rate(recipe, step, total_steps, lr_peak=None, warmup_steps=None):
     """Linear warmup, then cosine decay of the schedule from 1 to 0; lr = lr_peak * mul + lr_floor."""
     opt = recipe['optim']
