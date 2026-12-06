@@ -85,7 +85,7 @@ class Model:
         minimised)."""
         cfg = self.recipe['loss']
         loss_l1 = 0
-        for i in range(5):
+        for i in range(len(out.merged)):
             loss_l1 *= cfg['l1_decay']
             loss_l1 += (out.merged[i] - gt).abs().mean()
         loss_l1 *= cfg['l1_weight']
@@ -97,7 +97,7 @@ class Model:
             + ((out.flow_list[-1] ** 2 + 1e-6).sum(1) ** 0.5).mean() * cfg['flow_magnitude_weight']
         )
         loss_encode = 0
-        for i in range(5):
+        for i in range(len(out.merged)):
             loss_encode *= cfg['encode_decay']
             loss_encode += self.encode_loss(out.merged[i], gt)
         loss_encode += self.encode_loss(out.teacher_merged[0], gt) + self.encode_loss(
