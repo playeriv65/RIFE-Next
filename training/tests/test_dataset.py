@@ -101,3 +101,53 @@ def test_vimeo_converter(tmp_path):
         'split': 'train',
     }
     assert os.path.islink(out / '00001_0001' / '00002.png')
+
+
+def test_stack_below_is_channel_reversal_first_and_flip_after():
+    img = np.arange(2 * 3 * 3, dtype=np.uint8).reshape(2, 3, 3)
+    first = FrameDataset.stack_below([img], reverse_channels=True)[0]
+    retry = FrameDataset.stack_below([img], reverse_channels=False)[0]
+    assert first.shape == retry.shape == (4, 3, 3)
+    assert np.array_equal(first[:2], img) and np.array_equal(retry[:2], img)
+    assert np.array_equal(first[2:], img[:, :, ::-1])  # colour channels reversed
+    assert np.array_equal(retry[2:], img[:, ::-1, :])  # horizontally mirrored
+
+
+def test_height_padding_mode_follows_the_attempt(tmp_path, monkeypatch):
+    """A static pair is replaced by the next sequence; only the first attempt reverses channels."""
+    root = str(tmp_path)
+    rng = np.random.default_rng(0)
+    import cv2
+
+    rows = []
+    for i, static in enumerate((True, False)):
+        seq = f's{i}'
+        os.makedirs(os.path.join(root, 'pad', seq))
+        base = rng.integers(0, 255, (40, 96, 3), dtype=np.uint8)
+        for k in range(3):
+            frame = base if static else np.roll(base, 5 * k, axis=1)
+            cv2.imwrite(os.path.join(root, 'pad', seq, f'{k:05d}.png'), frame)
+        rows.append({'seq': seq, 'n': 3, 'ext': 'png', 'h': 40, 'w': 96, 'fps': None})
+    with open(os.path.join(root, 'pad', 'index.jsonl'), 'w') as f:
+        f.writelines(json.dumps({**r, 'split': 'train'}) + '\n' for r in rows)
+    policies = os.path.join(root, 'datasets.toml')
+    with open(policies, 'w') as f:
+        f.write(
+            '[defaults]\ncrop = 64\nmirror_pad_below = 64\nmin_mean_diff = 0.005\n'
+            'interp = "linear"\nallow_repeat = false\n[pad]\nwindow = 3\n'
+        )
+    modes = []
+    original = FrameDataset.stack_below
+    monkeypatch.setattr(
+        FrameDataset,
+        'stack_below',
+        staticmethod(
+            lambda imgs, reverse_channels: (
+                modes.append(reverse_channels),
+                original(imgs, reverse_channels),
+            )[1]
+        ),
+    )
+    train = FrameDataset(root, parse_mix('pad'), 'train', policies)
+    train[0]
+    assert modes == [True, False]

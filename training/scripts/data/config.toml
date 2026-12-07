@@ -15,23 +15,25 @@ val_target = 200                      # triplets, whole film groups
 frame_names = ["frame1.jpg", "frame2.jpg", "frame3.jpg"]
 
 # SportsSloMo: 30 fps 1280x720 videos; train list = third-party train_vfi.txt, test list = test_vfi.txt.
+# Train clips = train list minus the clips also in the test list; every non-overlapping `window`-frame
+# window of the whole clip video is stored (the author's range(0, n - 7, 7)); val clips: val_windows_per_clip.
 [sportsslomo]
 videos = "SportsSloMo/videos"
 train_list = "SportsSloMo/splits/SportsSloMo_VFI_Splits/train_vfi.txt"
 test_list = "SportsSloMo/splits/SportsSloMo_VFI_Splits/test_vfi.txt"
 window = 7                            # consecutive frames per sequence (author's SportsSloMo window)
-train_windows_per_clip = 2
 val_clips = 150
 val_windows_per_clip = 1
 
-# Adobe240: 240 fps 1280x720 videos; Super SloMo train/test lists.
+# Adobe240: 240 fps 1280x720 videos; train list = the author's adobe240fps_folder_train.txt (in this
+# directory, video names without extension), minus the videos of the Super SloMo test list.
+# Every non-overlapping window of `window` consecutive frames is stored (range(0, n - 14, 14)).
 [adobe240]
 videos = "Adobe240/raw/original_high_fps_videos"
-train_list = "Adobe240/supersloMo_train_list.txt"
+train_list = "adobe240fps_folder_train.txt"   # relative to this directory
 test_list = "Adobe240/supersloMo_test_list.txt"
-span = 14                             # source frames per window (author's Adobe240 window)
-stride = 2                            # keep every 2nd frame of the window -> 7 frames at 120 fps
-keep_every_nth_window = 2
+window = 14
+fps = 240.0
 val_videos = 4
 
 # GoPro_Large_all: sharp 240 fps 1280x720 frames; official train/test sequence dirs.
@@ -39,7 +41,6 @@ val_videos = 4
 root = "GoPro/large_all"
 span = 14
 stride = 2
-keep_every_nth_window = 1
 val_seqs = 2
 
 # X4K1000FPS train: 768x768 crops, 65 frames at 1000 fps per clip.

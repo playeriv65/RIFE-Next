@@ -12,9 +12,11 @@
 #                 drawn, relative to the native frame; `size` = [width, height].
 #
 # [defaults] apply to every dataset: random `crop` x `crop` window, frames shorter than
-# `mirror_pad_below` get a horizontally mirrored copy stacked below, and a sample whose img0 and
-# img1 differ by less than `min_mean_diff` (mean absolute difference, [0, 1]) is replaced by the
-# next sequence.
+# `mirror_pad_below` get a copy of themselves stacked below, and a sample whose img0 and img1 differ
+# by less than `min_mean_diff` (mean absolute difference, [0, 1]) is replaced by the next sequence.
+# As in the author's reader the copy is the colour-channel reversal `img[:, :, ::-1]` (not a mirror)
+# on the first attempt at a sample, and the horizontal flip `img[:, ::-1, :]` on the attempts after
+# a static pair.
 
 [defaults]
 crop = 384
@@ -46,10 +48,9 @@ window = 7
 allow_repeat = true
 resize = [{ p = 0.5, size = [640, 360] }]
 
-# Stored as 7 frames spanning 14 source frames (every 2nd), see docs/data.md; the author picks 3 of
-# 14 consecutive frames.
+# Stored as the author's windows: 14 consecutive frames, 3 of them picked per sample.
 [adobe240]
-window = 7
+window = 14
 allow_repeat = true
 resize = [{ p = 0.5, size = [640, 360] }]
 

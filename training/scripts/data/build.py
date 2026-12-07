@@ -14,7 +14,9 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import deque
 from multiprocessing import Pool
+from multiprocessing.pool import ThreadPool
 from pathlib import Path
 
 import cv2
@@ -74,11 +76,19 @@ def run_windows(job: dict) -> dict:
             for seq, idxs in todo:
                 finish(seq, idxs, [cv2.imread(src[i]) for i in idxs])
         else:
+            # Decode sequentially; keep only the frames the pending windows still need (a clip can
+            # have thousands of 720p frames).
+            todo.sort(key=lambda w: w[1][0])
+            pending = deque(todo)
             needed = {i for _, idxs in todo for i in idxs}
-            frames = dict(_iter_video(src, needed))
-            for seq, idxs in todo:
-                if all(i in frames for i in idxs):
-                    finish(seq, idxs, [frames[i] for i in idxs])
+            buf: dict[int, object] = {}
+            for i, img in _iter_video(src, needed):
+                buf[i] = img
+                while pending and all(k in buf for k in pending[0][1]):
+                    seq, idxs = pending.popleft()
+                    finish(seq, idxs, [buf[k] for k in idxs])
+                    floor = pending[0][1][0] if pending else None
+                    buf = {k: v for k, v in buf.items() if floor is not None and k >= floor}
     return {
         "records": recs,
         "planned": planned,
@@ -109,8 +119,24 @@ def run_copy(job: dict) -> dict:
 
 
 # ---------------------------------------------------------------- planners
-def pick_windows(starts: list[int], keep_every: int) -> list[int]:
-    return starts[::keep_every]
+def video_frame_counts(paths: list[Path]) -> dict[Path, int]:
+    """Number of frames each video decodes to (the container header can overstate it by ~10)."""
+
+    def count(p: Path) -> int:
+        cap = cv2.VideoCapture(str(p))
+        n = 0
+        while cap.grab():
+            n += 1
+        cap.release()
+        return n
+
+    with ThreadPool(24) as pool:
+        return dict(zip(paths, pool.map(count, paths, chunksize=4), strict=True))
+
+
+def author_window_starts(n: int, window: int) -> list[int]:
+    """The author's windows of one clip: range(0, n - window, window)."""
+    return list(range(0, n - window, window))
 
 
 def plan_atd12k(cfg, roots, out, params, rng):
@@ -194,13 +220,16 @@ def plan_sportsslomo(cfg, roots, out, params, rng):
     shared = sorted(set(tr) & set(te))
     clips = sorted(set(tr) - set(shared))
     val = set(rng.sample(clips, c["val_clips"]))
+    path = {clip: src / c["videos"] / f"{clip}.mp4" for clip in clips}
+    counts = video_frame_counts([path[clip] for clip in clips if clip not in val])
     jobs = []
     for clip in clips:
-        starts = windows_in_runs(tr[clip], c["window"])
-        split = "val" if clip in val else "train"
-        starts = evenly(
-            starts, c["val_windows_per_clip" if split == "val" else "train_windows_per_clip"]
-        )
+        if clip in val:
+            split = "val"
+            starts = evenly(windows_in_runs(tr[clip], c["window"]), c["val_windows_per_clip"])
+        else:
+            split = "train"
+            starts = author_window_starts(counts[path[clip]], c["window"])
         if not starts:
             continue
         jobs.append(
@@ -210,49 +239,58 @@ def plan_sportsslomo(cfg, roots, out, params, rng):
                 "params": params,
                 "fps": 30.0,
                 "split": split,
-                "source": ("video", str(src / c["videos"] / f"{clip}.mp4")),
+                "source": ("video", str(path[clip])),
                 "windows": [(f"{clip}_f{s:04d}", list(range(s, s + c["window"]))) for s in starts],
             }
         )
-    return jobs, {"excluded": {"clips_in_both_lists": shared}, "val_clips": len(val)}
+    return jobs, {
+        "excluded": {"clips_in_both_lists": shared},
+        "val_clips": len(val),
+        "train_clips": len(counts),
+        "train_video_frames": sum(counts.values()),
+    }
 
 
 def plan_adobe240(cfg, roots, out, params, rng):
     c = cfg["adobe240"]
     src = roots["src"]
     vd = src / c["videos"]
-    train = [l.strip() for l in (src / c["train_list"]).read_text().splitlines() if l.strip()]
+    on_disk = {p.stem: p.name for p in vd.iterdir() if not p.name.startswith(".")}
+    listed = [l.strip() for l in (common.CONFIG_PATH.parent / c["train_list"]).read_text().splitlines()]
+    listed = [l for l in listed if l]
     test = [l.strip() for l in (src / c["test_list"]).read_text().splitlines() if l.strip()]
-    assert not set(train) & set(test), "adobe240 train/test lists overlap"
-    missing = [v for v in train if not (vd / v).exists()]
+    test_stems = {Path(t).stem for t in test}
+    missing = [v for v in listed if v not in on_disk]
     if missing:
         raise SystemExit(f"adobe240: listed train videos missing: {missing[:3]}")
-    unlisted = sorted({p.name for p in vd.iterdir()} - set(train) - set(test))
-    val = set(rng.sample(sorted(train), c["val_videos"]))
+    shared = sorted(set(listed) & test_stems)
+    train = sorted(set(listed) - test_stems)
+    unlisted = sorted(set(on_disk) - set(listed) - test_stems)
+    val = set(rng.sample(train, c["val_videos"]))
+    counts = video_frame_counts([vd / on_disk[v] for v in train])
     jobs = []
-    for v in sorted(train):
-        cap = cv2.VideoCapture(str(vd / v))
-        n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        cap.release()
-        starts = pick_windows(list(range(0, n - c["span"], c["span"])), c["keep_every_nth_window"])
-        k = c["span"] // c["stride"]
-        stem = Path(v).stem
+    for v in train:
+        starts = author_window_starts(counts[vd / on_disk[v]], c["window"])
         jobs.append(
             {
                 "kind": "windows",
                 "out": str(out),
                 "params": params,
-                "fps": 240.0 / c["stride"],
+                "fps": c["fps"],
                 "split": "val" if v in val else "train",
-                "source": ("video", str(vd / v)),
-                "windows": [
-                    (f"{stem}_f{s:05d}", [s + c["stride"] * j for j in range(k)]) for s in starts
-                ],
+                "source": ("video", str(vd / on_disk[v])),
+                "windows": [(f"{v}_f{s:05d}", list(range(s, s + c["window"]))) for s in starts],
             }
         )
     return jobs, {
-        "excluded": {"videos_not_in_either_list": unlisted, "test_videos": test},
+        "excluded": {
+            "videos_not_in_either_list": unlisted,
+            "author_train_videos_in_test_list": shared,
+            "test_videos": test,
+        },
         "val_videos": sorted(val),
+        "train_videos": len(counts),
+        "train_video_frames": sum(counts.values()),
     }
 
 
@@ -266,9 +304,7 @@ def plan_gopro(cfg, roots, out, params, rng):
     jobs = []
     for s in train:
         files = sorted(str(p) for p in (root / "train" / s).glob("*.png"))
-        starts = pick_windows(
-            list(range(0, len(files) - c["span"], c["span"])), c["keep_every_nth_window"]
-        )
+        starts = author_window_starts(len(files), c["span"])
         k = c["span"] // c["stride"]
         jobs.append(
             {

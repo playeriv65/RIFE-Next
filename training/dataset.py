@@ -124,7 +124,7 @@ class FrameDataset(Dataset):
         return [im[x : x + h, y : y + w] for im in imgs]
 
     def mirror_to(self, imgs, h, w):
-        """Stack mirrored copies until the frame is at least h x w (and below mirror_pad_below)."""
+        """Stack horizontally mirrored copies until the frame is at least h x w."""
         out = []
         for im in imgs:
             while im.shape[0] < h:
@@ -134,16 +134,26 @@ class FrameDataset(Dataset):
             out.append(im)
         return out
 
+    @staticmethod
+    def stack_below(imgs, reverse_channels):
+        """The author's height padding: each frame with a copy of itself stacked below. His first
+        attempt at a sample stacks the colour-channel reversal `img[:, :, ::-1]` (not a mirror); the
+        attempts after a static pair stack the horizontal flip `img[:, ::-1, :]`."""
+        return [
+            np.concatenate((im, im[:, :, ::-1] if reverse_channels else im[:, ::-1, :]), 0)
+            for im in imgs
+        ]
+
     def train_sample(self, index):
         crop = self.defaults['crop']
-        for _ in range(len(self.entries)):
+        for attempt in range(len(self.entries)):
             ds_id, row = self.entries[index]
             policy = self.policies[ds_id]
             frames, timestep = self.choose_frames(policy, row['n'], True)
             imgs = [self.read_frame(ds_id, row, k) for k in frames]
             imgs = self.resize(policy, imgs)
             if imgs[0].shape[0] < policy['mirror_pad_below']:
-                imgs = self.mirror_to(imgs, policy['mirror_pad_below'], 0)
+                imgs = self.stack_below(imgs, reverse_channels=attempt == 0)
             imgs = self.mirror_to(imgs, crop, crop)
             diff = np.abs(imgs[0].astype(np.int16) - imgs[2]).mean() / 255.0
             if diff >= policy['min_mean_diff']:

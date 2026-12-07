@@ -10,6 +10,7 @@ import json
 import random
 import re
 import sys
+from multiprocessing.pool import ThreadPool
 from pathlib import Path
 
 import cv2
@@ -80,17 +81,20 @@ def check(
             f"index/dirs differ: {len(set(seqs) - dirs)} missing dirs, {len(dirs - set(seqs))} unindexed dirs"
         )
     keys = {"seq", "n", "ext", "h", "w", "fps", "split"}
-    for r in recs:
+
+    def check_record(r: dict) -> str | None:
         if set(r) != keys or r["split"] not in ("train", "val") or r["ext"] not in ("jpg", "png"):
-            errs.append(f"bad record {r}")
-            break
+            return f"bad record {r}"
         files = sorted(p.name for p in (d / r["seq"]).iterdir())
         if files != [f"{i:05d}.{r['ext']}" for i in range(r["n"])]:
-            errs.append(f"{r['seq']}: frame files {files[:3]}.. != n={r['n']}")
-            break
+            return f"{r['seq']}: frame files {files[:3]}.. != n={r['n']}"
         for i in (0, r["n"] - 1):
             if frame_size(d / r["seq"] / files[i]) != (r["h"], r["w"]):
-                errs.append(f"{r['seq']}: frame {i} size differs from index")
+                return f"{r['seq']}: frame {i} size differs from index"
+        return None
+
+    with ThreadPool(32) as pool:  # network disk: latency bound, not CPU bound
+        errs += [e for e in pool.map(check_record, recs, chunksize=64) if e]
     by = {"train": set(), "val": set()}
     for r in recs:
         by[r["split"]].add(source_key(ds, r["seq"]))
