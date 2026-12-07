@@ -32,5 +32,5 @@ def build_encoder(recipe):
     """Encoder of `build_flownet(recipe)` (the EMA copy that the feature loss runs through)."""
     arch = recipe['arch']
     if arch.get('candidate') in LOWRES:
-        return LowResEncoder(LOWRES[arch['candidate']].enc)
+        return LowResEncoder(LOWRES[arch['candidate']])
     return Encoder(_light_cfg(arch)) if 'candidate' in arch else Head()

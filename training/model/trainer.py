@@ -138,6 +138,11 @@ class Model:
                 return scale
         return cfg['default']
 
+    def draw_extra(self):
+        """Number of shared coarse levels of this step (`[arch] train_extra`, uniform), from the global NumPy RNG."""
+        choices = self.recipe['arch']['train_extra']
+        return int(choices[np.random.randint(len(choices))])
+
     def update(self, imgs, gt, timestep, learning_rate, cons_scale=1.0):
         """One optimiser step on a batch (imgs = cat(img0, img1), timestep shape [B,1,1,1])."""
         for param_group in self.optimG.param_groups:
@@ -147,8 +152,9 @@ class Model:
         use_pred_time = bool(
             np.random.uniform(0, 1) < self.recipe['student_scale']['pred_time_prob']
         )
+        extra = {'n_extra': self.draw_extra()} if 'train_extra' in self.recipe['arch'] else {}
         out = self.flownet_update(
-            torch.cat((imgs, gt), 1), timestep, scale=scale, use_pred_time=use_pred_time
+            torch.cat((imgs, gt), 1), timestep, scale=scale, use_pred_time=use_pred_time, **extra
         )
         losses = self.losses(out, gt, cons_scale)
         self.optimG.zero_grad()

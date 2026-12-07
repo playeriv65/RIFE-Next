@@ -15,8 +15,13 @@ from tests.synthetic import make_root
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # (recipe, crop = val size): the full 4.25 graph on 64 px crops, a light candidate with the 4.25.lite pyramid
-# (largest scale 32) on 128 px crops
-CASES = [('recipe_v4.25.toml', 64), ('recipe_light_e3.toml', 128)]
+# (largest scale 32) on 128 px crops, a low-resolution candidate with a random number of shared coarse levels per step
+# (DDP with find_unused_parameters)
+CASES = [
+    ('recipe_v4.25.toml', 64),
+    ('recipe_light_e3.toml', 128),
+    ('recipe_lowres_q8_ms_cvx.toml', 128),
+]
 
 
 def train_args(recipe, size):

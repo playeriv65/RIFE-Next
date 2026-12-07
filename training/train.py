@@ -12,7 +12,7 @@ import tomllib
 
 import numpy as np
 import torch
-from accelerate import Accelerator
+from accelerate import Accelerator, DistributedDataParallelKwargs
 from torch.utils.data import DataLoader, Subset
 from torch.utils.tensorboard import SummaryWriter
 
@@ -452,7 +452,9 @@ if __name__ == '__main__':
         recipe['optim']['warmup_steps'] if args.warmup_steps is None else args.warmup_steps
     )
     # Accelerate reads the torchrun rank layout and creates the process group.
-    accelerator = Accelerator()
+    # A network whose shared level count varies per step leaves a parameter unused in some steps (DDP needs the search).
+    ddp = DistributedDataParallelKwargs(**recipe.get('ddp', {}))
+    accelerator = Accelerator(kwargs_handlers=[ddp])
     if accelerator.num_processes != int(os.environ.get('WORLD_SIZE', '1')):
         raise SystemExit(
             f'Accelerate sees {accelerator.num_processes} processes, torchrun started '
