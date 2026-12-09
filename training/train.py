@@ -180,7 +180,7 @@ def to_batch(data, device):
 
 
 @torch.no_grad()
-def evaluate(model, val_data, lpips_fn, accelerator, step, epoch, writer):
+def evaluate(model, val_data, lpips_fn, milo_fn, accelerator, step, epoch, writer):
     """Held-out loss terms, PSNR and LPIPS(alex) of the EMA flow network, sharded over ranks."""
     start = time.time()
     names = None
@@ -195,25 +195,28 @@ def evaluate(model, val_data, lpips_fn, accelerator, step, epoch, writer):
             if any(i >= len(out.merged) - 1 for i in blocks):
                 raise ValueError('--eval_blocks must select intermediate outputs')
             sums = torch.zeros(
-                4 + len(names) + 2 * len(blocks), device=accelerator.device, dtype=torch.float64
+                5 + len(names) + 3 * len(blocks), device=accelerator.device, dtype=torch.float64
             )
         b = gt.shape[0]
         mse = ((pred - gt) ** 2).mean((1, 2, 3))
         mse_tea = ((tea - gt) ** 2).mean((1, 2, 3))
         # Frames are BGR; LPIPS expects RGB in [-1, 1].
         lp = lpips_fn(pred.flip(1) * 2 - 1, gt.flip(1) * 2 - 1).flatten()
+        milo = milo_fn([pred, *(out.merged[i] for i in blocks)], gt)
         sums[0] += b
         sums[1] += (-10 * torch.log10(mse)).sum()
         sums[2] += (-10 * torch.log10(mse_tea)).sum()
         sums[3] += lp.sum()
+        sums[4] += milo[0].double() * b
         for j, k in enumerate(names):
-            sums[4 + j] += losses[k].double() * b
+            sums[5 + j] += losses[k].double() * b
         for j, i in enumerate(blocks):
             frame = out.merged[i]
-            offset = 4 + len(names) + 2 * j
+            offset = 5 + len(names) + 3 * j
             mse_stage = ((frame - gt) ** 2).mean((1, 2, 3))
             sums[offset] += (-10 * torch.log10(mse_stage)).sum()
             sums[offset + 1] += lpips_fn(frame.flip(1) * 2 - 1, gt.flip(1) * 2 - 1).sum()
+            sums[offset + 2] += milo[j + 1].double() * b
     sums = accelerator.reduce(sums, 'sum')
     if not accelerator.is_main_process:
         return
@@ -225,12 +228,14 @@ def evaluate(model, val_data, lpips_fn, accelerator, step, epoch, writer):
         'psnr': sums[1].item() / n,
         'psnr_teacher': sums[2].item() / n,
         'lpips_alex': sums[3].item() / n,
+        'milo': sums[4].item() / n,
     }
-    metrics.update({k: sums[4 + j].item() / n for j, k in enumerate(names)})
+    metrics.update({k: sums[5 + j].item() / n for j, k in enumerate(names)})
     for j, i in enumerate(blocks):
-        offset = 4 + len(names) + 2 * j
+        offset = 5 + len(names) + 3 * j
         metrics[f'psnr_block{i}'] = sums[offset].item() / n
         metrics[f'lpips_alex_block{i}'] = sums[offset + 1].item() / n
+        metrics[f'milo_block{i}'] = sums[offset + 2].item() / n
     metrics['eval_time_s'] = time.time() - start
     metrics['wall_time'] = time.time()
     print('eval ' + json.dumps(metrics), flush=True)
@@ -273,6 +278,9 @@ def train(model, accelerator, recipe):
     )
     import lpips
 
+    from model.milo import build_milo_metric
+
+    milo_fn = build_milo_metric(accelerator.device)
     lpips_fn = lpips.LPIPS(net='alex', verbose=False).to(accelerator.device).eval()
 
     if args.extend_from_epoch and (
@@ -312,7 +320,7 @@ def train(model, accelerator, recipe):
             )
         if args.init_weights:
             model.load_weights(args.init_weights)
-        evaluate(model, val_data, lpips_fn, accelerator, 0, 0, writer)
+        evaluate(model, val_data, lpips_fn, milo_fn, accelerator, 0, 0, writer)
     review = None
     if main and args.review_fixture and args.review_interval:
         review = TrainingReview(
@@ -425,7 +433,7 @@ def train(model, accelerator, recipe):
                 break
         stopping = manual_stop(accelerator)
         if (epoch + 1) % args.eval_interval == 0 or epoch + 1 == epochs or stopping:
-            evaluate(model, val_data, lpips_fn, accelerator, step, epoch + 1, writer)
+            evaluate(model, val_data, lpips_fn, milo_fn, accelerator, step, epoch + 1, writer)
         if main:
             model.save_weights(args.log_dir)
             if args.proxy_gpu is not None:
