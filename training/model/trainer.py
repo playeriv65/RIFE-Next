@@ -7,6 +7,7 @@ import torch
 from torch.optim import AdamW
 
 from model.factory import build_encoder, build_flownet
+from model.milo import MILOLoss
 from model.ssim import SSIM
 from model.vgg import VGGPerceptualLoss
 
@@ -48,7 +49,9 @@ class Model:
         for module in (self.flownet, self.encode_target):
             module.requires_grad_(False)
         self.ss = SSIM(loss['ssim_window'], loss['ssim_stride']).to(self.device)
-        self.vgg = VGGPerceptualLoss(loss['vgg_indices'], loss['vgg_weights']).to(self.device)
+        self.milo = MILOLoss(loss['milo'], self.device) if 'milo' in loss else None
+        if self.milo is None:
+            self.vgg = VGGPerceptualLoss(loss['vgg_indices'], loss['vgg_weights']).to(self.device)
         self.sync_ema()
         self.window_stats = None
         accelerator.register_for_checkpointing(self.flownet, self.encode_target)
@@ -106,27 +109,31 @@ class Model:
         )
         loss_encode *= cfg['encode_weight']
         auxiliary = cfg.get('aux_perceptual_blocks', ())
-        if auxiliary:
-            reference = self.vgg.reference(gt)
-            loss_vgg, loss_gram = self.vgg.compare(out.merged[-1], reference)
+        blocks = [*auxiliary, len(out.merged) - 1]
+        if len(set(blocks)) != len(blocks) or any(i < 0 or i >= len(out.merged) for i in blocks):
+            raise ValueError(f'invalid auxiliary perceptual blocks {auxiliary}')
+        if 'milo' in cfg:
+            scores = self.milo([out.merged[i] for i in blocks], gt)
+            perceptual = dict(zip(blocks, scores))
+            final_terms = {'loss_milo': scores[-1]}
+            feature_loss = scores[-1] + loss_encode
         else:
-            loss_vgg, loss_gram = self.vgg(out.merged[-1], gt)
+            perceptual = {}
+            if auxiliary:
+                reference = self.vgg.reference(gt)
+                vgg, gram = self.vgg.compare(out.merged[-1], reference)
+                for i in auxiliary:
+                    perceptual[i] = sum(self.vgg.compare(out.merged[i], reference))
+            else:
+                vgg, gram = self.vgg(out.merged[-1], gt)
+            final_terms = {'loss_vgg': vgg, 'loss_gram': gram}
+            feature_loss = vgg + loss_encode + gram
         loss_ssim = -self.ss(out.merged[-1], gt) * cfg['ssim_weight']
         aux_terms = {}
         for i in auxiliary:
-            if not 0 <= i < len(out.merged) - 1 or i in aux_terms:
-                raise ValueError(f'invalid auxiliary perceptual block {i}')
-            vgg, gram = self.vgg.compare(out.merged[i], reference)
             ssim = -self.ss(out.merged[i], gt) * cfg['ssim_weight']
-            aux_terms[i] = (vgg + gram + ssim) * cfg['aux_perceptual_weight']
-        total = (
-            (loss_vgg + loss_encode + loss_gram)
-            + loss_tea
-            + loss_cons
-            + loss_l1
-            + loss_ssim
-            + out.loss_time
-        )
+            aux_terms[i] = (perceptual[i] + ssim) * cfg['aux_perceptual_weight']
+        total = feature_loss + loss_tea + loss_cons + loss_l1 + loss_ssim + out.loss_time
         if aux_terms:
             total = total + sum(aux_terms.values())
         return {
@@ -134,8 +141,7 @@ class Model:
             'loss_l1': loss_l1,
             'loss_tea': loss_tea,
             'loss_encode': loss_encode,
-            'loss_vgg': loss_vgg,
-            'loss_gram': loss_gram,
+            **final_terms,
             'loss_cons': loss_cons,
             'loss_time': out.loss_time,
             'loss_ssim': loss_ssim,
