@@ -18,6 +18,7 @@ from torch.utils.tensorboard import SummaryWriter
 
 from dataset import FrameDataset, MixSampler, parse_mix
 from model.recipe import cons_scale, learning_rate, load_recipe, plan_length
+from model.review import TrainingReview
 from model.trainer import Model
 
 CKPT_DIR = 'checkpoints'
@@ -255,6 +256,20 @@ def train(model, accelerator, recipe):
         if args.init_weights:
             model.load_weights(args.init_weights)
         evaluate(model, val_data, lpips_fn, accelerator, 0, 0, writer)
+    review = None
+    if main and args.review_fixture and args.review_interval:
+        review = TrainingReview(
+            args.log_dir, args.review_fixture, args.review_interval, args.review_publish_command
+        )
+        review.snapshot(
+            model.flownet,
+            accelerator.device,
+            recipe['student_scale']['default'],
+            state.epoch,
+            state.step,
+            state.epoch >= epochs,
+        )
+        review.publish(final=state.epoch >= epochs)
     if state.epoch >= epochs:
         if main:
             print(f'training already complete ({epochs} epochs)', flush=True)
@@ -347,6 +362,16 @@ def train(model, accelerator, recipe):
                 proxy = launch_proxy(epoch + 1, step, proxy)
         state.epoch, state.step = epoch + 1, step
         save_checkpoint(accelerator, state)
+        if review:
+            review.snapshot(
+                model.flownet,
+                accelerator.device,
+                recipe['student_scale']['default'],
+                state.epoch,
+                state.step,
+                state.epoch == epochs,
+            )
+            review.publish(final=state.epoch == epochs)
         longest_epoch = max(longest_epoch, time.time() - epoch_start)
         window_start = step_end = time.time()
         data_wait = 0.0
@@ -399,6 +424,22 @@ def parse_args():
         '--log_dir', default='train_log', help='checkpoints, tensorboard, eval.jsonl'
     )
     parser.add_argument('--num_workers', default=8, type=int)
+    parser.add_argument(
+        '--review_interval',
+        type=int,
+        default=5,
+        help='save aligned held-out frames at epoch zero, every N epochs and the final epoch; zero disables',
+    )
+    parser.add_argument(
+        '--review_fixture',
+        default=os.environ.get('RIFE_REVIEW_FIXTURE'),
+        help='frame-review fixture directory with manifest.json and lossless GT frames',
+    )
+    parser.add_argument(
+        '--review_publish_command',
+        default=os.environ.get('RIFE_REVIEW_PUBLISH_COMMAND'),
+        help='website importer receiving base64 tar on stdin (unset: local snapshots only)',
+    )
     parser.add_argument('--eval_interval', default=1, type=int, help='evaluate every N epochs')
     parser.add_argument(
         '--eval_blocks',
@@ -456,6 +497,8 @@ def parse_args():
     args = parser.parse_args()
     if any(i < 0 for i in args.eval_blocks) or len(set(args.eval_blocks)) != len(args.eval_blocks):
         parser.error('--eval_blocks must contain unique non-negative block numbers')
+    if args.review_interval < 0:
+        parser.error('--review_interval must be nonnegative')
     if args.train_root is None:
         parser.error('--train_root or RIFE_TRAIN_ROOT is required')
     return args
