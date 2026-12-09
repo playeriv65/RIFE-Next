@@ -1,13 +1,29 @@
 """Contracts of current-level refinement, intermediate supervision, and early inference exits."""
 
+import sys
+
+import pytest
 import torch
 from torch import nn
 
 from model.flownet import FlownetCas, FlownetOutput
 from model.trainer import Model
 from model.vgg import VGGPerceptualLoss
+from train import parse_args
 
 WIDTHS = (8, 8, 8, 8, 8)
+
+
+def test_eval_blocks_cli(monkeypatch, capsys):
+    args = ['train.py', '--train_root', '.']
+    monkeypatch.setattr(sys, 'argv', args)
+    assert parse_args().eval_blocks == []
+    monkeypatch.setattr(sys, 'argv', [*args, '--eval_blocks', '2', '3'])
+    assert parse_args().eval_blocks == [2, 3]
+    monkeypatch.setattr(sys, 'argv', [*args, '--eval_blocks', '2', '2'])
+    with pytest.raises(SystemExit, match='2'):
+        parse_args()
+    assert 'unique non-negative block numbers' in capsys.readouterr().err
 
 
 def small_pair():
