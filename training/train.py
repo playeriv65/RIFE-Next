@@ -401,6 +401,13 @@ def parse_args():
     parser.add_argument('--num_workers', default=8, type=int)
     parser.add_argument('--eval_interval', default=1, type=int, help='evaluate every N epochs')
     parser.add_argument(
+        '--eval_blocks',
+        default=[],
+        nargs='+',
+        type=int,
+        help='zero-based intermediate block indices to score alongside the final output',
+    )
+    parser.add_argument(
         '--val_size',
         default=[256, 384],
         nargs=2,
