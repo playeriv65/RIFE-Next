@@ -105,8 +105,20 @@ class Model:
             out.teacher_merged[1], gt
         )
         loss_encode *= cfg['encode_weight']
-        loss_vgg, loss_gram = self.vgg(out.merged[-1], gt)
+        auxiliary = cfg.get('aux_perceptual_blocks', ())
+        if auxiliary:
+            reference = self.vgg.reference(gt)
+            loss_vgg, loss_gram = self.vgg.compare(out.merged[-1], reference)
+        else:
+            loss_vgg, loss_gram = self.vgg(out.merged[-1], gt)
         loss_ssim = -self.ss(out.merged[-1], gt) * cfg['ssim_weight']
+        aux_terms = {}
+        for i in auxiliary:
+            if not 0 <= i < len(out.merged) - 1 or i in aux_terms:
+                raise ValueError(f'invalid auxiliary perceptual block {i}')
+            vgg, gram = self.vgg.compare(out.merged[i], reference)
+            ssim = -self.ss(out.merged[i], gt) * cfg['ssim_weight']
+            aux_terms[i] = (vgg + gram + ssim) * cfg['aux_perceptual_weight']
         total = (
             (loss_vgg + loss_encode + loss_gram)
             + loss_tea
@@ -115,6 +127,8 @@ class Model:
             + loss_ssim
             + out.loss_time
         )
+        if aux_terms:
+            total = total + sum(aux_terms.values())
         return {
             'total': total,
             'loss_l1': loss_l1,
@@ -125,6 +139,7 @@ class Model:
             'loss_cons': loss_cons,
             'loss_time': out.loss_time,
             'loss_ssim': loss_ssim,
+            **{f'loss_aux_block{i}': value for i, value in aux_terms.items()},
         }
 
     def draw_scale(self):
@@ -197,8 +212,13 @@ class Model:
     def evaluate_batch(self, imgs, gt, timestep, scale=None):
         """Held-out pass of the EMA flow network (the released weights): fixed pyramid, true
         timestep, same loss terms as training. Returns (student prediction, teacher prediction, losses)."""
+        out, losses = self.evaluation_output(imgs, gt, timestep, scale)
+        return out.merged[-1], out.teacher_merged[0], losses
+
+    @torch.no_grad()
+    def evaluation_output(self, imgs, gt, timestep, scale=None):
         self.flownet.eval()
         scale = self.recipe['student_scale']['default'] if scale is None else scale
         out = self.flownet(torch.cat((imgs, gt), 1), timestep, scale=scale, use_pred_time=False)
         losses = self.losses(out, gt)
-        return out.merged[-1], out.teacher_merged[0], losses
+        return out, losses

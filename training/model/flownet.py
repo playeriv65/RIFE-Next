@@ -75,6 +75,9 @@ class Flownet(nn.Module):
         self.convblock = nn.Sequential(*[ResConv(c) for _ in range(8)])
         self.lastconv = nn.Sequential(nn.ConvTranspose2d(c, 4 * 13, 4, 2, 1), nn.PixelShuffle(2))
 
+    def decode(self, x):
+        return self.lastconv(self.convblock(self.conv0(x)))
+
     def forward(self, x, flow, scale=1):
         x = F.interpolate(x, scale_factor=1.0 / scale, mode='bilinear', align_corners=False)
         if flow is not None:
@@ -84,9 +87,7 @@ class Flownet(nn.Module):
                 / scale
             )
             x = torch.cat((x, flow), 1)
-        feat = self.conv0(x)
-        feat = self.convblock(feat)
-        tmp = self.lastconv(feat)
+        tmp = self.decode(x)
         tmp = F.interpolate(tmp, scale_factor=scale, mode='bilinear', align_corners=False)
         flow = tmp[:, :4] * scale
         mask = tmp[:, 4:5]
@@ -251,9 +252,14 @@ def finish_cascade(
 
 
 class FlownetCas(nn.Module):
-    def __init__(self, widths=(192, 128, 96, 64, 24), teacher_width=64, cons_weight=0.005):
+    def __init__(
+        self, widths=(192, 128, 96, 64, 24), teacher_width=64, cons_weight=0.005, cascade='full'
+    ):
         super().__init__()
+        if cascade not in ('full', 'level_res'):
+            raise ValueError(f'unknown cascade {cascade!r}')
         self.cons_weight = cons_weight
+        self.cascade = cascade
         self.block0 = Flownet(7 + 8, c=widths[0])
         self.block1 = Flownet(8 + 4 + 8 + 8, c=widths[1])
         self.block2 = Flownet(8 + 4 + 8 + 8, c=widths[2])
@@ -263,7 +269,46 @@ class FlownetCas(nn.Module):
         self.teacher = Flownet(teacher_in_planes(4), c=teacher_width)
         self.caltime = make_caltime(4)
 
-    def forward(self, x, timestep=0.5, scale=(16, 8, 4, 2, 1), use_pred_time=False):
+    @staticmethod
+    def resize(x, size):
+        if x.shape[-2:] == size:
+            return x
+        return F.interpolate(x, size=size, mode='bilinear', align_corners=False)
+
+    def level_res(self, blocks, scale, img0, img1, f0, f1, timestep):
+        """Keep the refinement state on the current grid, with flow in full-frame pixels."""
+        h, w = img0.shape[-2:]
+        source0 = torch.cat((img0, f0), 1)
+        source1 = torch.cat((img1, f1), 1)
+        flows, masks, feats = [], [], []
+        state = None
+        for block, s in zip(blocks, scale):
+            size = (h // s, w // s)
+            a, b = self.resize(source0, size), self.resize(source1, size)
+            t = self.resize(timestep, size)
+            if state is None:
+                raw = block.decode(torch.cat((a[:, :3], b[:, :3], a[:, 3:], b[:, 3:], t), 1))
+                flow = raw[:, :4] * s
+            else:
+                state = self.resize(state, size)
+                flow = state[:, :4]
+                local_flow = flow / s
+                a = warp(a, local_flow[:, :2])
+                b = warp(b, local_flow[:, 2:])
+                inputs = torch.cat(
+                    (a[:, :3], b[:, :3], a[:, 3:], b[:, 3:], t, state[:, 4:], local_flow), 1
+                )
+                raw = block.decode(inputs)
+                flow = flow + raw[:, :4] * s
+            state = torch.cat((flow, raw[:, 4:]), 1)
+            flows.append(flow)
+            masks.append(raw[:, 4:5])
+            feats.append(raw[:, 5:])
+        return flows, masks, feats
+
+    def forward(
+        self, x, timestep=0.5, scale=(16, 8, 4, 2, 1), use_pred_time=False, max_blocks=None
+    ):
         """x = cat(img0, img1[, gt]). With gt the teachers and time predictor run (training and
         held-out loss); without it this is the inference graph. `use_pred_time` feeds the time
         predictor's output instead of `timestep` to the student blocks."""
@@ -288,9 +333,24 @@ class FlownetCas(nn.Module):
         warped_img1 = img1
         flow = mask = feat = warped_f0 = warped_f1 = None
         stu = [self.block0, self.block1, self.block2, self.block3, self.block4]
-        for i in range(5):
+        if max_blocks is not None:
+            if gt.shape[1] or not 1 <= max_blocks <= len(stu):
+                raise ValueError('max_blocks must select 1..5 student blocks in inference')
+            stu = stu[:max_blocks]
+        if self.cascade == 'level_res':
+            flows, masks, feats = self.level_res(stu, scale, img0, img1, f0, f1, timestep)
+            size = img0.shape[-2:]
+            # Full-size renders are loss outputs, never inputs to a subsequent student block.
+            flow_list = [self.resize(f, size) for f in flows]
+            mask_list = [self.resize(m, size) for m in masks]
+            feat_list = [self.resize(f[:, :1], size) for f in feats]
+            feat = self.resize(feats[-1], size)
+            warped = [(warp(img0, f[:, :2]), warp(img1, f[:, 2:])) for f in flow_list]
+            flow = flow_list[-1]
+            warped_f0, warped_f1 = warp(f0, flow[:, :2]), warp(f1, flow[:, 2:])
+        for i, block in enumerate(stu if self.cascade == 'full' else ()):
             if flow is not None:
-                flow_d, mask, feat = stu[i](
+                flow_d, mask, feat = block(
                     torch.cat(
                         (warped_img0, warped_img1, warped_f0, warped_f1, timestep, mask, feat), 1
                     ),
@@ -299,7 +359,7 @@ class FlownetCas(nn.Module):
                 )
                 flow = flow + flow_d
             else:
-                flow, mask, feat = stu[i](
+                flow, mask, feat = block(
                     torch.cat((img0, img1, f0, f1, timestep), 1), None, scale=scale[i]
                 )
             mask_list.append(mask)

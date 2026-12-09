@@ -138,12 +138,18 @@ def evaluate(model, val_data, lpips_fn, accelerator, step, epoch, writer):
     start = time.time()
     names = None
     sums = None
+    blocks = tuple(args.eval_blocks)
     for data in val_data:
         imgs, gt, timestep = to_batch(data, accelerator.device)
-        pred, tea, losses = model.evaluate_batch(imgs, gt, timestep)
+        out, losses = model.evaluation_output(imgs, gt, timestep)
+        pred, tea = out.merged[-1], out.teacher_merged[0]
         if names is None:
             names = list(losses)
-            sums = torch.zeros(4 + len(names), device=accelerator.device, dtype=torch.float64)
+            if any(i >= len(out.merged) - 1 for i in blocks):
+                raise ValueError('--eval_blocks must select intermediate outputs')
+            sums = torch.zeros(
+                4 + len(names) + 2 * len(blocks), device=accelerator.device, dtype=torch.float64
+            )
         b = gt.shape[0]
         mse = ((pred - gt) ** 2).mean((1, 2, 3))
         mse_tea = ((tea - gt) ** 2).mean((1, 2, 3))
@@ -155,6 +161,12 @@ def evaluate(model, val_data, lpips_fn, accelerator, step, epoch, writer):
         sums[3] += lp.sum()
         for j, k in enumerate(names):
             sums[4 + j] += losses[k].double() * b
+        for j, i in enumerate(blocks):
+            frame = out.merged[i]
+            offset = 4 + len(names) + 2 * j
+            mse_stage = ((frame - gt) ** 2).mean((1, 2, 3))
+            sums[offset] += (-10 * torch.log10(mse_stage)).sum()
+            sums[offset + 1] += lpips_fn(frame.flip(1) * 2 - 1, gt.flip(1) * 2 - 1).sum()
     sums = accelerator.reduce(sums, 'sum')
     if not accelerator.is_main_process:
         return
@@ -168,6 +180,10 @@ def evaluate(model, val_data, lpips_fn, accelerator, step, epoch, writer):
         'lpips_alex': sums[3].item() / n,
     }
     metrics.update({k: sums[4 + j].item() / n for j, k in enumerate(names)})
+    for j, i in enumerate(blocks):
+        offset = 4 + len(names) + 2 * j
+        metrics[f'psnr_block{i}'] = sums[offset].item() / n
+        metrics[f'lpips_alex_block{i}'] = sums[offset + 1].item() / n
     metrics['eval_time_s'] = time.time() - start
     metrics['wall_time'] = time.time()
     print('eval ' + json.dumps(metrics), flush=True)
@@ -431,6 +447,8 @@ def parse_args():
             parser.error(f'{config_path}: unknown options {sorted(unknown)}')
         parser.set_defaults(**config)
     args = parser.parse_args()
+    if any(i < 0 for i in args.eval_blocks) or len(set(args.eval_blocks)) != len(args.eval_blocks):
+        parser.error('--eval_blocks must contain unique non-negative block numbers')
     if args.train_root is None:
         parser.error('--train_root or RIFE_TRAIN_ROOT is required')
     return args

@@ -1,0 +1,6 @@
+base = "recipe_v4.25.lite.toml"
+
+[loss]
+# Block numbers are zero-based. Final-frame VGG, Gram, and SSIM weights are unchanged.
+aux_perceptual_blocks = [2, 3]
+aux_perceptual_weight = 0.25

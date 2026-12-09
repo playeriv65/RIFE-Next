@@ -25,7 +25,12 @@ def build_flownet(recipe):
         )
     if 'candidate' in arch:
         return LightCas(_light_cfg(arch), teacher_width=arch['teacher_width'], cons_weight=cons)
-    return FlownetCas(widths=arch['widths'], teacher_width=arch['teacher_width'], cons_weight=cons)
+    return FlownetCas(
+        widths=arch['widths'],
+        teacher_width=arch['teacher_width'],
+        cons_weight=cons,
+        cascade=arch.get('cascade', 'full'),
+    )
 
 
 def build_encoder(recipe):

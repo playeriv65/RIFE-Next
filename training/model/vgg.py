@@ -52,20 +52,25 @@ class VGGPerceptualLoss(nn.Module):
                     feats.append(_ScaleGrad.apply(f, self.GRAD_SCALE) if f.requires_grad else f)
         return feats
 
-    def forward(self, X, Y):
-        # Y is the target: no graph, so its forward stores no activations. Gram matrices and both
-        # losses run in fp32 (fp16 only for the convs; the Gram of unnormalised features overflows).
-        with torch.no_grad():
-            feats_y = self.features(Y)
-        feats_x = self.features(X)
+    @torch.no_grad()
+    def reference(self, target):
+        return [(f, self.gram(f)) for f in self.features(target)]
+
+    @staticmethod
+    def gram(f):
+        n, c, h, w = f.shape
+        flat = f.reshape(n, c, h * w)
+        return torch.matmul(flat, flat.transpose(-2, -1)) / (h * w)
+
+    def compare(self, prediction, reference):
+        # Gram and feature losses stay in fp32 even with autocast feature convolutions.
+        feats_x = self.features(prediction)
         loss0 = 0
         loss1 = 0
-        for k, (fx, fy) in enumerate(zip(feats_x, feats_y)):
-            n, c, h, w = fx.shape
-            pX = fx.reshape(n, c, h * w)
-            pY = fy.reshape(n, c, h * w)
-            gX = torch.matmul(pX, pX.transpose(-2, -1)) / (h * w)
-            gY = torch.matmul(pY, pY.transpose(-2, -1)) / (h * w)
+        for k, (fx, (fy, gy)) in enumerate(zip(feats_x, reference)):
             loss0 += self.layer_weights[k] * (fx - fy).abs().mean()
-            loss1 += self.layer_weights[k] * ((gX - gY) ** 2).mean()
+            loss1 += self.layer_weights[k] * ((self.gram(fx) - gy) ** 2).mean()
         return loss0, loss1
+
+    def forward(self, prediction, target):
+        return self.compare(prediction, self.reference(target))
