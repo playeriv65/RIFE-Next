@@ -39,7 +39,20 @@ class TrainState:
         return {'config': self.config, 'epoch': self.epoch, 'step': self.step}
 
     def load_state_dict(self, state):
-        if state['config'] != self.config:
+        previous = state['config']
+        restart = self.config.get('extend_from_epoch')
+        if restart and previous != self.config:
+            # Only admit the terminal checkpoint of the explicitly named prior horizon.
+            expected = {**self.config, 'epoch_total': restart}
+            del expected['extend_from_epoch']
+            if (
+                self.config['epoch_total'] > restart
+                and previous == expected
+                and state['epoch'] == restart
+                and state['step'] == restart * previous['step_per_epoch']
+            ):
+                previous = self.config
+        if previous != self.config:
             raise SystemExit(
                 f'checkpoint config {state["config"]} != current {self.config}; use a new --log_dir'
             )
@@ -113,6 +126,13 @@ def write_run_config(recipe, accelerator):
             indent=1,
         )
     os.replace(settings + '.tmp', settings)
+
+
+def manual_stop(accelerator):
+    if not args.stop_file:
+        return False
+    request = torch.tensor(int(os.path.exists(args.stop_file)), device=accelerator.device)
+    return bool(accelerator.reduce(request, 'sum').item())
 
 
 def no_time_for_epoch(accelerator, epoch_seconds):
@@ -255,7 +275,13 @@ def train(model, accelerator, recipe):
 
     lpips_fn = lpips.LPIPS(net='alex', verbose=False).to(accelerator.device).eval()
 
+    if args.extend_from_epoch and (
+        args.steps is not None or not 0 < args.extend_from_epoch < epochs
+    ):
+        raise ValueError('--extend_from_epoch requires an epoch-based run with a later final epoch')
+    schedule_offset = args.extend_from_epoch * step_per_epoch
     state = TrainState(
+        **({'extend_from_epoch': args.extend_from_epoch} if args.extend_from_epoch else {}),
         recipe=recipe,
         epoch_total=epochs,
         **({'steps': args.steps} if args.steps is not None else {}),
@@ -280,6 +306,10 @@ def train(model, accelerator, recipe):
             write_run_config(recipe, accelerator)
             print(f'resumed from {resume} epoch={state.epoch} step={state.step}', flush=True)
     else:
+        if args.extend_from_epoch:
+            raise ValueError(
+                '--extend_from_epoch requires the completed prior checkpoint in --log_dir'
+            )
         if args.init_weights:
             model.load_weights(args.init_weights)
         evaluate(model, val_data, lpips_fn, accelerator, 0, 0, writer)
@@ -315,6 +345,12 @@ def train(model, accelerator, recipe):
     proxy = None
     for epoch in range(state.epoch, epochs):
         # The newest checkpoint already holds this point, so stopping here loses nothing.
+        if manual_stop(accelerator):
+            if main:
+                print(
+                    f'stop requested before epoch {epoch}; latest checkpoint retained', flush=True
+                )
+            return
         if no_time_for_epoch(accelerator, longest_epoch):
             if main:
                 print(
@@ -332,7 +368,13 @@ def train(model, accelerator, recipe):
             imgs = torch.cat((imgs, imgs.flip(-1)), 0)
             gt = torch.cat((gt, gt.flip(-1)), 0)
             timestep = torch.cat((timestep, timestep.flip(-1)), 0)
-            lr = learning_rate(recipe, step, total_steps, args.lr_peak, args.warmup_steps)
+            lr = learning_rate(
+                recipe,
+                step - schedule_offset,
+                total_steps - schedule_offset,
+                args.lr_peak,
+                args.warmup_steps,
+            )
             _, info = model.update(imgs, gt, timestep, lr, cons_scale(recipe, step))
             step += 1
             if info['skipped'].item():
@@ -381,7 +423,8 @@ def train(model, accelerator, recipe):
             step_end = time.time()
             if step == total_steps:
                 break
-        if (epoch + 1) % args.eval_interval == 0 or epoch + 1 == epochs:
+        stopping = manual_stop(accelerator)
+        if (epoch + 1) % args.eval_interval == 0 or epoch + 1 == epochs or stopping:
             evaluate(model, val_data, lpips_fn, accelerator, step, epoch + 1, writer)
         if main:
             model.save_weights(args.log_dir)
@@ -396,9 +439,16 @@ def train(model, accelerator, recipe):
                 recipe['student_scale']['default'],
                 state.epoch,
                 state.step,
-                state.epoch == epochs,
+                state.epoch == epochs or stopping,
             )
-            review.publish(final=state.epoch == epochs)
+            review.publish(final=state.epoch == epochs or stopping)
+        if stopping:
+            if main:
+                print(
+                    f'stopped at epoch {state.epoch} with checkpoint at step {state.step}',
+                    flush=True,
+                )
+            break
         longest_epoch = max(longest_epoch, time.time() - epoch_start)
         window_start = step_end = time.time()
         data_wait = 0.0
@@ -503,6 +553,17 @@ def parse_args():
     )
     parser.add_argument(
         '--proxy_numa', default=None, type=int, help='NUMA node to bind the proxy run to'
+    )
+    parser.add_argument(
+        '--extend_from_epoch',
+        default=0,
+        type=int,
+        help='resume a completed epoch horizon and restart the LR schedule at that boundary',
+    )
+    parser.add_argument(
+        '--stop_file',
+        default=None,
+        help='finish the current epoch, checkpoint and publish its frames when this file exists',
     )
     parser.add_argument('--seed', default=1234, type=int)
     parser.add_argument(
