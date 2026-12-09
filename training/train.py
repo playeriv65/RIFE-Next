@@ -24,6 +24,7 @@ from model.trainer import Model
 CKPT_DIR = 'checkpoints'
 LATEST = 'latest'
 KEEP_CHECKPOINTS = 2
+DEFAULT_EPOCHS = 1000
 
 
 class TrainState:
@@ -70,7 +71,8 @@ def save_checkpoint(accelerator, state):
             f.write(name + '\n')
         os.replace(os.path.join(root, LATEST + '.tmp'), os.path.join(root, LATEST))
         done = sorted(
-            d for d in os.listdir(root) if d.startswith('step_') and not d.endswith('.tmp')
+            (d for d in os.listdir(root) if d.startswith('step_') and d[5:].isdecimal()),
+            key=lambda d: int(d[5:]),
         )
         for old in done[:-KEEP_CHECKPOINTS]:
             shutil.rmtree(os.path.join(root, old))
@@ -87,6 +89,30 @@ def latest_checkpoint():
     if not os.path.isdir(path):
         raise SystemExit(f'{marker} names missing checkpoint {path}')
     return path
+
+
+def write_run_config(recipe, accelerator):
+    """Persist a fresh run or a successfully validated resume."""
+    commit = subprocess.run(
+        ['git', 'rev-parse', '--short', 'HEAD'],
+        check=False,
+        cwd=os.path.dirname(os.path.abspath(__file__)),
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    settings = os.path.join(args.log_dir, 'run_config.json')
+    with open(settings + '.tmp', 'w') as f:
+        json.dump(
+            {
+                'args': vars(args),
+                'recipe': recipe,
+                'commit': commit,
+                'world_size': accelerator.num_processes,
+            },
+            f,
+            indent=1,
+        )
+    os.replace(settings + '.tmp', settings)
 
 
 def no_time_for_epoch(accelerator, epoch_seconds):
@@ -251,6 +277,7 @@ def train(model, accelerator, recipe):
         # and `state`.
         accelerator.load_state(resume)
         if main:
+            write_run_config(recipe, accelerator)
             print(f'resumed from {resume} epoch={state.epoch} step={state.step}', flush=True)
     else:
         if args.init_weights:
@@ -388,7 +415,9 @@ def parse_args():
         help='TOML run config: top-level keys are the option names below (dashes as '
         'underscores); explicit command-line options override it',
     )
-    parser.add_argument('--epoch', default=150, type=int)
+    parser.add_argument(
+        '--epoch', type=int, help=f'whole training epochs (default for new runs: {DEFAULT_EPOCHS})'
+    )
     parser.add_argument(
         '--steps',
         default=None,
@@ -495,6 +524,15 @@ def parse_args():
             parser.error(f'{config_path}: unknown options {sorted(unknown)}')
         parser.set_defaults(**config)
     args = parser.parse_args()
+    if args.epoch is None:
+        args.epoch = DEFAULT_EPOCHS
+        # Preserve a previous default when resuming a run created before the default changed.
+        settings = os.path.join(args.log_dir, 'run_config.json')
+        if os.path.isfile(os.path.join(args.log_dir, CKPT_DIR, LATEST)) and os.path.isfile(
+            settings
+        ):
+            with open(settings) as f:
+                args.epoch = json.load(f)['args']['epoch']
     if any(i < 0 for i in args.eval_blocks) or len(set(args.eval_blocks)) != len(args.eval_blocks):
         parser.error('--eval_blocks must contain unique non-negative block numbers')
     if args.review_interval < 0:
@@ -529,27 +567,8 @@ if __name__ == '__main__':
             f'{os.environ.get("WORLD_SIZE")}: {accelerator.state.distributed_type}'
         )
     os.makedirs(args.log_dir, exist_ok=True)
-    if accelerator.is_main_process:
-        # Every resolved option and recipe constant of this run (a resume overwrites it with the
-        # same values: TrainState refuses a changed config).
-        commit = subprocess.run(
-            ['git', 'rev-parse', '--short', 'HEAD'],
-            check=False,
-            cwd=os.path.dirname(os.path.abspath(__file__)),
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        with open(os.path.join(args.log_dir, 'run_config.json'), 'w') as f:
-            json.dump(
-                {
-                    'args': vars(args),
-                    'recipe': recipe,
-                    'commit': commit,
-                    'world_size': accelerator.num_processes,
-                },
-                f,
-                indent=1,
-            )
+    if accelerator.is_main_process and latest_checkpoint() is None:
+        write_run_config(recipe, accelerator)
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)

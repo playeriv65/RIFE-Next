@@ -1,5 +1,8 @@
 """plan_length: whole epochs without `steps`, exactly `steps` optimizer steps with it."""
 
+import json
+import sys
+
 import pytest
 
 from model.recipe import learning_rate, load_recipe, plan_length
@@ -30,3 +33,21 @@ def test_schedule_is_a_function_of_total_steps_only():
     assert learning_rate(recipe, total, total) == pytest.approx(
         recipe['optim']['lr_floor'], abs=1e-12
     )
+
+
+def test_epoch_default_and_legacy_resume_budget(tmp_path, monkeypatch):
+    from train import parse_args
+
+    command = ['train.py', '--train_root', str(tmp_path), '--log_dir', str(tmp_path)]
+    monkeypatch.setattr(sys, 'argv', [*command, '--config', 'configs/train_vimeo_atd_adobe.toml'])
+    args = parse_args()
+    assert (args.epoch, args.review_interval, args.steps) == (1000, 5, None)
+    monkeypatch.setattr(sys, 'argv', [*command, '--config', 'configs/scratch_vimeo_atd_adobe.toml'])
+    assert parse_args().epoch == 150
+    (tmp_path / 'checkpoints').mkdir()
+    (tmp_path / 'checkpoints/latest').write_text('step_00001000')
+    (tmp_path / 'run_config.json').write_text(json.dumps({'args': {'epoch': 150}}))
+    monkeypatch.setattr(sys, 'argv', command)
+    assert parse_args().epoch == 150
+    monkeypatch.setattr(sys, 'argv', [*command, '--epoch', '2'])
+    assert parse_args().epoch == 2
