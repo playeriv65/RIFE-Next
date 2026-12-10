@@ -19,7 +19,7 @@ from torch.utils.tensorboard import SummaryWriter
 from dataset import FrameDataset, MixSampler, parse_mix
 from model.recipe import cons_scale, learning_rate, load_recipe, plan_length
 from model.review import TrainingReview
-from model.trainer import Model
+from model.trainer import WEIGHTS_NAME, Model
 
 CKPT_DIR = 'checkpoints'
 LATEST = 'latest'
@@ -91,6 +91,20 @@ def save_checkpoint(accelerator, state):
             shutil.rmtree(os.path.join(root, old))
         print(f'checkpoint {final} epoch={state.epoch} step={state.step}', flush=True)
     accelerator.wait_for_everyone()
+
+
+def archive_ema(epoch, step):
+    """Keep a separate, atomically published EMA export for each completed epoch."""
+    if args.ema_history_root:
+        run = os.path.basename(os.path.abspath(args.log_dir))
+        history = os.path.join(args.ema_history_root, run)
+    else:
+        history = os.path.join(args.log_dir, 'ema_history')
+    os.makedirs(history, exist_ok=True)
+    dest = os.path.join(history, f'epoch_{epoch:04d}_step_{step:08d}.pkl')
+    tmp = dest + '.tmp'
+    shutil.copyfile(os.path.join(args.log_dir, WEIGHTS_NAME), tmp)
+    os.replace(tmp, dest)
 
 
 def latest_checkpoint():
@@ -436,6 +450,7 @@ def train(model, accelerator, recipe):
             evaluate(model, val_data, lpips_fn, milo_fn, accelerator, step, epoch + 1, writer)
         if main:
             model.save_weights(args.log_dir)
+            archive_ema(epoch + 1, step)
             if args.proxy_gpu is not None:
                 proxy = launch_proxy(epoch + 1, step, proxy)
         state.epoch, state.step = epoch + 1, step
@@ -509,6 +524,11 @@ def parse_args():
     )
     parser.add_argument(
         '--log_dir', default='train_log', help='checkpoints, tensorboard, eval.jsonl'
+    )
+    parser.add_argument(
+        '--ema_history_root',
+        default=os.environ.get('RIFE_EMA_HISTORY_ROOT'),
+        help='store every epoch EMA under this root and the run name (default: log_dir/ema_history)',
     )
     parser.add_argument('--num_workers', default=8, type=int)
     parser.add_argument(

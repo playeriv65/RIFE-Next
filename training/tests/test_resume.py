@@ -138,6 +138,7 @@ def test_steps_option_fixes_total_steps(tmp_path):
         )
     )
     env['RIFE_REVIEW_FIXTURE'] = str(fixture)
+    env['RIFE_EMA_HISTORY_ROOT'] = str(tmp_path / 'archive')
     steps = 5
     subprocess.run(
         [*cmd, '--steps', str(steps)], check=True, env=env, cwd=ROOT, stdout=subprocess.DEVNULL
@@ -148,6 +149,10 @@ def test_steps_option_fixes_total_steps(tmp_path):
     last = train[steps]['epoch']
     assert last >= 1, 'synthetic epoch too long for a partial last epoch'
     assert max(e['epoch'] for e in evals.values()) == last + 1
+    exports = sorted((tmp_path / 'archive' / 'run').glob('*.pkl'))
+    assert len(exports) == last + 1
+    assert exports[-1].name == f'epoch_{last + 1:04d}_step_{steps:08d}.pkl'
+    assert exports[-1].read_bytes() == (tmp_path / 'run' / 'flownet.pkl').read_bytes()
     history = tmp_path / 'run' / 'review'
     assert sorted(p.name for p in history.glob('epoch-*')) == ['epoch-0', f'epoch-{last + 1}']
     saved = json.loads((history / f'epoch-{last + 1}' / 'manifest.json').read_text())
