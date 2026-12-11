@@ -205,7 +205,11 @@ def evaluate(model, val_data, lpips_fn, milo_fn, accelerator, step, epoch, write
     start = time.time()
     names = None
     sums = None
+    from model.eval_review import render_review, write_review
+
     blocks = tuple(args.eval_blocks)
+    review_batches = []
+    review_metrics = getattr(args, 'review_metrics', hasattr(val_data, 'dataset'))
     for data in val_data:
         imgs, gt, timestep = to_batch(data, accelerator.device)
         out, losses = model.evaluation_output(imgs, gt, timestep)
@@ -222,22 +226,37 @@ def evaluate(model, val_data, lpips_fn, milo_fn, accelerator, step, epoch, write
         mse_tea = ((tea - gt) ** 2).mean((1, 2, 3))
         # Frames are BGR; LPIPS expects RGB in [-1, 1].
         lp = lpips_fn(pred.flip(1) * 2 - 1, gt.flip(1) * 2 - 1).flatten()
-        milo = milo_fn([pred, *(out.merged[i] for i in blocks)], gt)
+        milo = milo_fn([pred, *(out.merged[i] for i in blocks)], gt, per_sample=True)
+        psnr = -10 * torch.log10(mse)
+        block_scores = {f'block{len(out.merged) - 1}': torch.stack((psnr, lp, milo[0]), dim=1)}
         sums[0] += b
-        sums[1] += (-10 * torch.log10(mse)).sum()
+        sums[1] += psnr.sum()
         sums[2] += (-10 * torch.log10(mse_tea)).sum()
         sums[3] += lp.sum()
-        sums[4] += milo[0].double() * b
+        sums[4] += milo[0].double().sum()
         for j, k in enumerate(names):
             sums[5 + j] += losses[k].double() * b
         for j, i in enumerate(blocks):
             frame = out.merged[i]
             offset = 5 + len(names) + 3 * j
             mse_stage = ((frame - gt) ** 2).mean((1, 2, 3))
-            sums[offset] += (-10 * torch.log10(mse_stage)).sum()
-            sums[offset + 1] += lpips_fn(frame.flip(1) * 2 - 1, gt.flip(1) * 2 - 1).sum()
-            sums[offset + 2] += milo[j + 1].double() * b
+            psnr_stage = -10 * torch.log10(mse_stage)
+            lp_stage = lpips_fn(frame.flip(1) * 2 - 1, gt.flip(1) * 2 - 1).flatten()
+            sums[offset] += psnr_stage.sum()
+            sums[offset + 1] += lp_stage.sum()
+            sums[offset + 2] += milo[j + 1].double().sum()
+            block_scores[f'block{i}'] = torch.stack((psnr_stage, lp_stage, milo[j + 1]), dim=1)
+        if review_metrics:
+            packed = torch.stack(tuple(block_scores.values())).cpu()
+            review_batches.append(
+                (data[2].clone(), data[1].clone(), dict(zip(block_scores, packed, strict=True)))
+            )
     sums = accelerator.reduce(sums, 'sum')
+    if review_metrics and torch.distributed.is_initialized():
+        gathered = [None] * accelerator.num_processes if accelerator.is_main_process else None
+        torch.distributed.gather_object(review_batches, gathered)
+    else:
+        gathered = [review_batches]
     if not accelerator.is_main_process:
         return
     n = sums[0].item()
@@ -257,6 +276,20 @@ def evaluate(model, val_data, lpips_fn, milo_fn, accelerator, step, epoch, write
         metrics[f'lpips_alex_block{i}'] = sums[offset + 1].item() / n
         metrics[f'milo_block{i}'] = sums[offset + 2].item() / n
     metrics['eval_time_s'] = time.time() - start
+    if review_metrics:
+        dataset = val_data.dataset
+        if isinstance(dataset, Subset):
+            dataset = dataset.dataset
+        manifest = write_review(
+            args.log_dir, epoch, step, dataset, (batch for rank in gathered for batch in rank)
+        )
+        publish_command = getattr(args, 'review_publish_command', None)
+        if publish_command or getattr(args, 'review_render', False):
+            from model.review import publish_in_background
+
+            root = render_review(args.log_dir, model, dataset, manifest)
+            if publish_command:
+                publish_in_background(root, publish_command)
     metrics['wall_time'] = time.time()
     print('eval ' + json.dumps(metrics), flush=True)
     with open(os.path.join(args.log_dir, 'eval.jsonl'), 'a') as f:
