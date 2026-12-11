@@ -12,6 +12,7 @@ import torch
 
 from model.recipe import learning_rate, load_recipe
 from tests.synthetic import make_root
+from train import validation_generator
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # (recipe, crop = val size): the full 4.25 graph on 64 px crops, a light candidate with the 4.25.lite pyramid
@@ -22,6 +23,27 @@ CASES = [
     ('recipe_light_e3.toml', 128),
     ('recipe_lowres_q8_ms_cvx.toml', 128),
 ]
+
+
+def test_extra_validation_keeps_training_rng():
+    from torch.utils.data import DataLoader
+
+    def training_draws(every_epoch):
+        torch.manual_seed(1234)
+        draws = []
+        val_data = DataLoader([1])
+        for epoch in range(1, 12):
+            draws.append(torch.randint(0, 2**31, (2,)))
+            if every_epoch or epoch % 5 == 0 or epoch == 11:
+                val_data.generator = (
+                    validation_generator(1234, epoch, 5, epoch == 11) if every_epoch else None
+                )
+                assert list(val_data) == [1]
+        return [torch.stack(draws), torch.get_rng_state()]
+
+    with torch.random.fork_rng(devices=[]):
+        for sparse, dense in zip(training_draws(False), training_draws(True), strict=True):
+            assert torch.equal(sparse, dense)
 
 
 def train_args(recipe, size):

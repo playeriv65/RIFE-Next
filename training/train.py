@@ -193,6 +193,12 @@ def to_batch(data, device):
     return data_gpu[:, :6], data_gpu[:, 6:9], timestep.to(device, non_blocking=True)
 
 
+def validation_generator(seed, epoch, previous_interval, terminal):
+    if previous_interval is None or epoch % previous_interval == 0 or terminal:
+        return None
+    return torch.Generator().manual_seed(seed + epoch)
+
+
 @torch.no_grad()
 def evaluate(model, val_data, lpips_fn, milo_fn, accelerator, step, epoch, writer):
     """Held-out loss terms, PSNR and LPIPS(alex) of the EMA flow network, sharded over ranks."""
@@ -447,6 +453,11 @@ def train(model, accelerator, recipe):
                 break
         stopping = manual_stop(accelerator)
         if (epoch + 1) % args.eval_interval == 0 or epoch + 1 == epochs or stopping:
+            # Existing validation boundaries must advance the training RNG as before.
+            # Additional evaluations use their own worker seed.
+            val_data.generator = validation_generator(
+                args.seed, epoch + 1, args.eval_rng_interval, epoch + 1 == epochs or stopping
+            )
             evaluate(model, val_data, lpips_fn, milo_fn, accelerator, step, epoch + 1, writer)
         if main:
             model.save_weights(args.log_dir)
@@ -549,6 +560,11 @@ def parse_args():
     )
     parser.add_argument('--eval_interval', default=1, type=int, help='evaluate every N epochs')
     parser.add_argument(
+        '--eval_rng_interval',
+        type=int,
+        help='previous evaluation interval when resuming at a new cadence, to preserve training RNG',
+    )
+    parser.add_argument(
         '--eval_blocks',
         default=[],
         nargs='+',
@@ -624,6 +640,10 @@ def parse_args():
                 args.epoch = json.load(f)['args']['epoch']
     if any(i < 0 for i in args.eval_blocks) or len(set(args.eval_blocks)) != len(args.eval_blocks):
         parser.error('--eval_blocks must contain unique non-negative block numbers')
+    if args.eval_interval <= 0 or (
+        args.eval_rng_interval is not None and args.eval_rng_interval <= 0
+    ):
+        parser.error('evaluation intervals must be positive')
     if args.review_interval < 0:
         parser.error('--review_interval must be nonnegative')
     if args.train_root is None:
