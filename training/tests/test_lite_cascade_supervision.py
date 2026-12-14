@@ -110,3 +110,11 @@ def test_added_stage_supervision_has_gradient_only_at_selected_outputs():
     torch.testing.assert_close(aux['total'], base['total'] + extra, rtol=0, atol=0)
     grads = torch.autograd.grad(extra, frames, allow_unused=True)
     assert [i for i, g in enumerate(grads) if g is not None and g.abs().sum() > 0] == [2, 3]
+    trainer.recipe['loss']['aux_perceptual_ssim'] = False
+    no_aux_ssim = Trainer.losses(trainer, out, gt)
+    for block in (2, 3):
+        key = f'loss_aux_block{block}'
+        torch.testing.assert_close(
+            no_aux_ssim[key] - aux[key], 0.25 * 0.1 * trainer.ssim(frames[block], gt)
+        )
+    assert torch.equal(no_aux_ssim['loss_ssim'], base['loss_ssim'])

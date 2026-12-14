@@ -1,0 +1,5 @@
+base = "recipe_v4.25.lite.stage_loss.toml"
+
+[loss]
+# Keep the final block's SSIM term, but do not supervise the auxiliary blocks with it.
+aux_perceptual_ssim = false

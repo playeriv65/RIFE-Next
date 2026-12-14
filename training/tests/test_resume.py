@@ -2,19 +2,19 @@
 
 import json
 import os
-import signal
 import subprocess
 import sys
-import time
 
 import pytest
 import torch
+from safetensors.torch import load_file
 
 from model.recipe import learning_rate, load_recipe
 from tests.synthetic import make_root
 from train import validation_generator
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TRAIN_SCRIPT = os.path.join(ROOT, 'train.py')
 # (recipe, crop = val size): the full 4.25 graph on 64 px crops, a light candidate with the 4.25.lite pyramid
 # (largest scale 32) on 128 px crops, a low-resolution candidate with a random number of shared coarse levels per step
 # (DDP with find_unused_parameters)
@@ -76,7 +76,7 @@ def command(train_root, policies, log_dir, recipe, size):
         'torch.distributed.run',
         '--standalone',
         '--nproc_per_node=2',
-        os.path.join(ROOT, 'train.py'),
+        TRAIN_SCRIPT,
         '--log_dir',
         log_dir,
         '--dataset_policies',
@@ -107,16 +107,40 @@ def test_kill_then_resume_equals_uninterrupted(tmp_path, recipe, size):
     subprocess.run(cmd, check=True, env=env, cwd=ROOT, stdout=subprocess.DEVNULL)
 
     cmd, env = command(train_root, policies, part, recipe, size)
-    proc = subprocess.Popen(
-        cmd, env=env, cwd=ROOT, stdout=subprocess.DEVNULL, start_new_session=True
-    )
     latest = os.path.join(part, 'checkpoints', 'latest')
-    deadline = time.time() + 600
-    while not os.path.exists(latest):
-        assert proc.poll() is None and time.time() < deadline, 'no checkpoint before exit'
-        time.sleep(0.05)
-    os.killpg(proc.pid, signal.SIGKILL)  # crash right after the first epoch boundary
-    assert proc.wait() == -signal.SIGKILL, 'run finished before the kill'
+    # Kill the publishing rank at the epoch boundary. Torchrun owns both rank
+    # processes and shuts down the surviving rank before reporting the failure.
+    crash_after_publish = """
+import os
+import runpy
+import signal
+import sys
+
+_, latest, *sys.argv = sys.argv
+replace = os.replace
+
+def replace_then_kill(src, dst, *args, **kwargs):
+    replace(src, dst, *args, **kwargs)
+    if os.fspath(dst) == latest:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+os.replace = replace_then_kill
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+    script_index = cmd.index(TRAIN_SCRIPT)
+    launcher, train = cmd[:script_index], cmd[script_index:]
+    crashed = subprocess.run(
+        [*launcher, '--no-python', sys.executable, '-c', crash_after_publish, latest, *train],
+        check=False,
+        env=env,
+        cwd=ROOT,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=600,
+    )
+    assert crashed.returncode and 'SIGKILL' in crashed.stderr, crashed.stderr
+    assert os.path.isfile(latest)
     assert not os.path.exists(os.path.join(part, 'flownet.pkl.tmp'))
 
     subprocess.run(cmd, check=True, env=env, cwd=ROOT, stdout=subprocess.DEVNULL)
@@ -181,3 +205,42 @@ def test_steps_option_fixes_total_steps(tmp_path):
     assert saved['step'] == steps and saved['blocks'] == [2, 3, 4]
     recipe_dict = load_recipe(os.path.join(ROOT, 'configs', recipe))
     assert train[steps]['lr'] == learning_rate(recipe_dict, steps - 1, steps, 1e-4, 2)
+
+
+def test_pause_mid_epoch_preserves_prefetched_batches_and_ema(tmp_path):
+    """Two ranks, two workers per rank, pause before the first logging boundary."""
+    recipe, size = CASES[0]
+    train_root = str(tmp_path / 'data')
+    policies = make_root(train_root, crop=size)
+    full, part = tmp_path / 'full', tmp_path / 'part'
+
+    def run(folder):
+        cmd, env = command(train_root, policies, str(folder), recipe, size)
+        cmd.extend(
+            ['--num_workers', '2', '--log_interval', '2', '--epoch', '2', '--keep_all_checkpoints']
+        )
+        subprocess.run(cmd, env=env, cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+
+    part.mkdir()
+    pause = part / 'PAUSE'
+    pause.touch()
+    run(part)
+    assert not pause.exists()
+    ckpt = part / 'checkpoints'
+    assert (ckpt / 'latest').read_text().strip() == 'step_00000001'
+    assert sorted(rows(part / 'eval.jsonl')) == [0]
+    assert not (part / 'train.jsonl').exists()
+    assert len(list((ckpt / 'step_00000001').glob('progress_*.pt'))) == 2
+    run(part)
+    run(full)
+    assert rows(part / 'train.jsonl') == rows(full / 'train.jsonl')
+    assert rows(part / 'eval.jsonl') == rows(full / 'eval.jsonl')
+    last = (ckpt / 'latest').read_text().strip()
+    assert last == (full / 'checkpoints/latest').read_text().strip()
+    students = [load_file(d / 'checkpoints' / last / 'model.safetensors') for d in (part, full)]
+    torch.testing.assert_close(*students, rtol=0, atol=0)
+    for filename in ('custom_checkpoint_0.pkl', 'custom_checkpoint_1.pkl', 'optimizer.bin'):
+        saved = [
+            torch.load(d / 'checkpoints' / last / filename, weights_only=True) for d in (part, full)
+        ]
+        torch.testing.assert_close(*saved, rtol=0, atol=0)

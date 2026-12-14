@@ -1,4 +1,4 @@
-"""Practical-RIFE v4.25 training on HF Accelerate (torchrun launch, DDP, epoch-boundary resume)."""
+"""Practical-RIFE v4.25 training on HF Accelerate (torchrun launch, DDP, step-level resume)."""
 
 import argparse
 import json
@@ -19,6 +19,7 @@ from torch.utils.tensorboard import SummaryWriter
 from dataset import FrameDataset, MixSampler, parse_mix
 from model.recipe import cons_scale, learning_rate, load_recipe, plan_length
 from model.review import TrainingReview
+from model.train_loader import TrainingLoader
 from model.trainer import WEIGHTS_NAME, Trainer
 
 CKPT_DIR = 'checkpoints'
@@ -34,9 +35,10 @@ class TrainState:
         self.config = config
         self.epoch = 0
         self.step = 0
+        self.skipped_in_a_row = self.skipped_total = 0
 
     def state_dict(self):
-        return {'config': self.config, 'epoch': self.epoch, 'step': self.step}
+        return dict(vars(self))
 
     def load_state_dict(self, state):
         previous = state['config']
@@ -58,14 +60,12 @@ class TrainState:
             )
         self.epoch = state['epoch']
         self.step = state['step']
+        self.skipped_in_a_row = state.get('skipped_in_a_row', 0)
+        self.skipped_total = state.get('skipped_total', 0)
 
 
-def save_checkpoint(accelerator, state):
-    """Write <log_dir>/checkpoints/step_N atomically, then point `latest` at it.
-
-    Called only at epoch boundaries, before the next DataLoader iterator draws its seed from the
-    torch RNG, so a resumed run continues bit-for-bit like an uninterrupted one.
-    """
+def save_checkpoint(accelerator, state, progress=None):
+    """Publish the complete checkpoint atomically after every rank finishes writing."""
     root = os.path.join(args.log_dir, CKPT_DIR)
     name = f'step_{state.step:08d}'
     tmp = os.path.join(root, name + '.tmp')
@@ -74,6 +74,8 @@ def save_checkpoint(accelerator, state):
         shutil.rmtree(tmp)
     accelerator.wait_for_everyone()
     accelerator.save_state(tmp)
+    if progress is not None:
+        torch.save(progress, os.path.join(tmp, f'progress_{accelerator.process_index}.pt'))
     accelerator.wait_for_everyone()
     if accelerator.is_main_process:
         final = os.path.join(root, name)
@@ -87,7 +89,7 @@ def save_checkpoint(accelerator, state):
             (d for d in os.listdir(root) if d.startswith('step_') and d[5:].isdecimal()),
             key=lambda d: int(d[5:]),
         )
-        for old in done[:-KEEP_CHECKPOINTS]:
+        for old in done[:-KEEP_CHECKPOINTS] if not args.keep_all_checkpoints else ():
             shutil.rmtree(os.path.join(root, old))
         print(f'checkpoint {final} epoch={state.epoch} step={state.step}', flush=True)
     accelerator.wait_for_everyone()
@@ -140,6 +142,12 @@ def write_run_config(recipe, accelerator):
             indent=1,
         )
     os.replace(settings + '.tmp', settings)
+
+
+def pause_requested(accelerator, path):
+    flag = accelerator.is_main_process and os.path.isfile(path)
+    request = torch.tensor(int(flag), device=accelerator.device)
+    return bool(accelerator.reduce(request, 'sum').item())
 
 
 def manual_stop(accelerator):
@@ -307,15 +315,7 @@ def train(trainer, accelerator, recipe):
     sampler = MixSampler(
         dataset, mix, accelerator.process_index, accelerator.num_processes, args.seed
     )
-    train_data = DataLoader(
-        dataset,
-        batch_size=args.batch_size,
-        num_workers=args.num_workers,
-        pin_memory=True,
-        drop_last=True,
-        sampler=sampler,
-        persistent_workers=False,
-    )
+    train_data = TrainingLoader(dataset, sampler, args.batch_size, args.num_workers)
     step_per_epoch = len(train_data)
     epochs, total_steps = plan_length(args.epoch, args.steps, step_per_epoch)
     val_mix = parse_mix(args.val_datasets) if args.val_datasets else mix
@@ -359,10 +359,20 @@ def train(trainer, accelerator, recipe):
     )
     accelerator.register_for_checkpointing(state)
     resume = latest_checkpoint()
+    loader_state = None
     if resume is not None:
         # Restores student, AdamW moments, EMA weights, Python/NumPy/torch/CUDA RNG of every rank
         # and `state`.
         accelerator.load_state(resume)
+        if state.epoch < epochs and state.step != state.epoch * step_per_epoch:
+            progress = torch.load(
+                os.path.join(resume, f'progress_{accelerator.process_index}.pt'),
+                map_location='cpu',
+                weights_only=True,
+            )
+            loader_state = progress['loader']
+            if progress['window'] is not None:
+                trainer.window_stats = progress['window'].to(accelerator.device)
         if main:
             write_run_config(recipe, accelerator)
             print(f'resumed from {resume} epoch={state.epoch} step={state.step}', flush=True)
@@ -374,20 +384,26 @@ def train(trainer, accelerator, recipe):
         if args.init_weights:
             trainer.load_weights(args.init_weights)
         evaluate(trainer, val_data, lpips_fn, milo_fn, accelerator, 0, 0, writer)
+        if args.keep_all_checkpoints:
+            if main:
+                trainer.save_weights(args.log_dir)
+                archive_ema(0, 0)
+            save_checkpoint(accelerator, state)
     review = None
     if main and args.review_fixture and args.review_interval:
         review = TrainingReview(
             args.log_dir, args.review_fixture, args.review_interval, args.review_publish_command
         )
-        review.snapshot(
-            trainer.ema_flownet,
-            accelerator.device,
-            recipe['student_scale']['default'],
-            state.epoch,
-            state.step,
-            state.epoch >= epochs,
-        )
-        review.publish(final=state.epoch >= epochs)
+        if loader_state is None:
+            review.snapshot(
+                trainer.ema_flownet,
+                accelerator.device,
+                recipe['student_scale']['default'],
+                state.epoch,
+                state.step,
+                state.epoch >= epochs,
+            )
+            review.publish(final=state.epoch >= epochs)
     if state.epoch >= epochs:
         if main:
             print(f'training already complete ({epochs} epochs)', flush=True)
@@ -401,7 +417,8 @@ def train(trainer, accelerator, recipe):
         )
     window_start = step_end = time.time()
     data_wait = 0.0
-    skipped_in_a_row = skipped_total = 0
+    pause_file = os.path.join(args.log_dir, 'PAUSE')
+    window_steps = 0
     longest_epoch = 0.0
     proxy = None
     for epoch in range(state.epoch, epochs):
@@ -421,8 +438,11 @@ def train(trainer, accelerator, recipe):
                 )
             return
         epoch_start = time.time()
-        sampler.set_epoch(epoch)
-        for i, data in enumerate(train_data):
+        offset = step - epoch * step_per_epoch
+        if not 0 <= offset < step_per_epoch:
+            raise ValueError(f'invalid offset {offset} for epoch {epoch}')
+        pausing = False
+        for data in train_data.epoch(epoch, offset, loader_state):
             data_wait += time.time() - step_end
             imgs, gt, timestep = to_batch(data, accelerator.device)
             # Each batch is trained together with its horizontal mirror (author's train.py).
@@ -438,29 +458,30 @@ def train(trainer, accelerator, recipe):
             )
             _, info = trainer.update(imgs, gt, timestep, lr, cons_scale(recipe, step))
             step += 1
+            window_steps += 1
             if info['skipped'].item():
-                skipped_in_a_row += 1
-                skipped_total += 1
+                state.skipped_in_a_row += 1
+                state.skipped_total += 1
                 print(
                     f'SKIPPED step {step} rank {accelerator.process_index}: non-finite gradient '
                     f'(grad_norm {info["grad_norm"].item()}, loss {info["total"].item()}); batch: '
                     + '; '.join(dataset.describe(s) for s in data[2]),
                     flush=True,
                 )
-                if skipped_in_a_row >= args.max_skipped_steps:
+                if state.skipped_in_a_row >= args.max_skipped_steps:
                     raise SystemExit(
-                        f'{skipped_in_a_row} consecutive non-finite steps at step {step}: the '
+                        f'{state.skipped_in_a_row} consecutive non-finite steps at step {step}: the '
                         'weights have diverged, resume from the last checkpoint'
                     )
             else:
-                skipped_in_a_row = 0
+                state.skipped_in_a_row = 0
             window = trainer.take_window_stats() if step % args.log_interval == 0 else None
             if step % args.log_interval == 0:
                 vals = {k: v.item() for k, v in info.items() if k != 'skipped'}
                 now = time.time()
-                s_per_step = (now - window_start) / args.log_interval
-                data_wait_per_step = data_wait / args.log_interval
-                window_start, data_wait = now, 0.0
+                s_per_step = (now - window_start) / window_steps
+                data_wait_per_step = data_wait / window_steps
+                window_start, data_wait, window_steps = now, 0.0, 0
                 if main:
                     row = {
                         'step': step,
@@ -473,7 +494,7 @@ def train(trainer, accelerator, recipe):
                         else 0.0,
                         **vals,
                         **window,
-                        'skipped_total': skipped_total,
+                        'skipped_total': state.skipped_total,
                     }
                     print('train ' + json.dumps(row), flush=True)
                     with open(os.path.join(args.log_dir, 'train.jsonl'), 'a') as f:
@@ -481,6 +502,22 @@ def train(trainer, accelerator, recipe):
                     for k, v in vals.items():
                         writer.add_scalar(f'loss/{k}', v, step)
                     writer.add_scalar('learning_rate', lr, step)
+            pausing = pause_requested(accelerator, pause_file)
+            if pausing and step < min(total_steps, (epoch + 1) * step_per_epoch):
+                state.epoch, state.step = epoch, step
+                save_checkpoint(
+                    accelerator,
+                    state,
+                    {
+                        'loader': train_data.state_dict(),
+                        'window': trainer.window_stats,
+                    },
+                )
+                if main:
+                    os.unlink(pause_file)
+                    print(f'paused at epoch {epoch} step {step}', flush=True)
+                    writer.close()
+                return
             step_end = time.time()
             if step == total_steps:
                 break
@@ -509,8 +546,11 @@ def train(trainer, accelerator, recipe):
                 state.epoch == epochs or stopping,
             )
             review.publish(final=state.epoch == epochs or stopping)
-        if stopping:
+        pausing = pausing or pause_requested(accelerator, pause_file)
+        if stopping or pausing:
             if main:
+                if pausing:
+                    os.unlink(pause_file)
                 print(
                     f'stopped at epoch {state.epoch} with checkpoint at step {state.step}',
                     flush=True,
@@ -519,6 +559,7 @@ def train(trainer, accelerator, recipe):
         longest_epoch = max(longest_epoch, time.time() - epoch_start)
         window_start = step_end = time.time()
         data_wait = 0.0
+        window_steps = 0
     if proxy is not None:
         proxy.wait()
 
@@ -574,6 +615,7 @@ def parse_args():
         default=os.environ.get('RIFE_EMA_HISTORY_ROOT'),
         help='store every epoch EMA under this root and the run name (default: log_dir/ema_history)',
     )
+    parser.add_argument('--keep_all_checkpoints', action='store_true')
     parser.add_argument('--num_workers', default=8, type=int)
     parser.add_argument(
         '--review_interval',
@@ -640,7 +682,7 @@ def parse_args():
     parser.add_argument(
         '--stop_file',
         default=None,
-        help='finish the current epoch, checkpoint and publish its frames when this file exists',
+        help='finish this epoch and save when this file exists; touch <log_dir>/PAUSE to pause after one step',
     )
     parser.add_argument('--seed', default=1234, type=int)
     parser.add_argument(

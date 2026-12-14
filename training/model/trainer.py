@@ -131,8 +131,10 @@ class Trainer:
         loss_ssim = -self.ssim(out.merged[-1], gt) * cfg['ssim_weight']
         aux_terms = {}
         for i in auxiliary:
-            ssim = -self.ssim(out.merged[i], gt) * cfg['ssim_weight']
-            aux_terms[i] = (perceptual[i] + ssim) * cfg['aux_perceptual_weight']
+            score = perceptual[i]
+            if cfg.get('aux_perceptual_ssim', True):
+                score = score - self.ssim(out.merged[i], gt) * cfg['ssim_weight']
+            aux_terms[i] = score * cfg['aux_perceptual_weight']
         total = feature_loss + loss_tea + loss_cons + loss_l1 + loss_ssim + out.loss_time
         if aux_terms:
             total = total + sum(aux_terms.values())

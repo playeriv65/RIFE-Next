@@ -151,3 +151,37 @@ def test_height_padding_mode_follows_the_attempt(tmp_path, monkeypatch):
     train = FrameDataset(root, parse_mix('pad'), 'train', policies)
     train[0]
     assert modes == [True, False]
+
+
+@pytest.mark.parametrize('workers', [0, 2])
+def test_resume_keeps_augmentation_order_across_multiple_pauses(root, workers):
+    import random
+    from itertools import islice
+
+    from torch.utils.data import DataLoader
+
+    from model.train_loader import TrainingLoader
+
+    path, policies = root
+    mix = parse_mix('vimeo_triplet,seven')
+    dataset = FrameDataset(path, mix, 'train', policies)
+    sampler = MixSampler(dataset, mix, 0, 1, 42)
+    sampler.set_epoch(4)
+    original = DataLoader(
+        dataset, batch_size=2, sampler=sampler, num_workers=workers, drop_last=True
+    )
+    before = random.getstate()
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(411)
+        expected = list(original)
+        final_rng = torch.get_rng_state()
+        random.setstate(before)
+        torch.manual_seed(411)
+        received, saved = [], None
+        for length in (1, 2, 4):
+            loader = TrainingLoader(dataset, sampler, 2, workers)
+            received.extend(islice(loader.epoch(4, len(received), saved), length))
+            saved = loader.state_dict()
+        assert torch.equal(torch.get_rng_state(), final_rng)
+        torch.testing.assert_close(received, expected, rtol=0, atol=0)
+    random.setstate(before)
