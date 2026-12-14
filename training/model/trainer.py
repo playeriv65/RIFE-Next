@@ -32,8 +32,8 @@ def read_weights(path):
     return {k[len('module.') :]: v for k, v in state.items()}
 
 
-class Model:
-    """Student `flownet_update` (trained, DDP), EMA copies `flownet` / `encode_target`."""
+class Trainer:
+    """Student `wrapped_student` (trained, DDP), EMA copies `ema_flownet` / `ema_encoder`."""
 
     def __init__(self, recipe, accelerator):
         self.recipe = recipe
@@ -41,28 +41,28 @@ class Model:
         self.device = accelerator.device
         opt = recipe['optim']
         loss = recipe['loss']
-        flownet_update = build_flownet(recipe)
-        optimizer = AdamW(flownet_update.parameters(), lr=1e-6, weight_decay=opt['weight_decay'])
-        self.flownet_update, self.optimG = accelerator.prepare(flownet_update, optimizer)
-        self.flownet = build_flownet(recipe).to(self.device)
-        self.encode_target = build_encoder(recipe).to(self.device)
-        for module in (self.flownet, self.encode_target):
+        student = build_flownet(recipe)
+        optimizer = AdamW(student.parameters(), lr=1e-6, weight_decay=opt['weight_decay'])
+        self.wrapped_student, self.optimizer = accelerator.prepare(student, optimizer)
+        self.ema_flownet = build_flownet(recipe).to(self.device)
+        self.ema_encoder = build_encoder(recipe).to(self.device)
+        for module in (self.ema_flownet, self.ema_encoder):
             module.requires_grad_(False)
-        self.ss = SSIM(loss['ssim_window'], loss['ssim_stride']).to(self.device)
+        self.ssim = SSIM(loss['ssim_window'], loss['ssim_stride']).to(self.device)
         self.milo = MILOLoss(loss['milo'], self.device) if 'milo' in loss else None
         if self.milo is None:
             self.vgg = VGGPerceptualLoss(loss['vgg_indices'], loss['vgg_weights']).to(self.device)
         self.sync_ema()
         self.window_stats = None
-        accelerator.register_for_checkpointing(self.flownet, self.encode_target)
+        accelerator.register_for_checkpointing(self.ema_flownet, self.ema_encoder)
 
     @property
     def student(self):
-        return self.accelerator.unwrap_model(self.flownet_update)
+        return self.accelerator.unwrap_model(self.wrapped_student)
 
     def sync_ema(self):
-        hard_update(self.flownet, self.student)
-        hard_update(self.encode_target, self.student.encode)
+        hard_update(self.ema_flownet, self.student)
+        hard_update(self.ema_encoder, self.student.encode)
 
     def load_weights(self, path):
         """Start from released weights: student and EMA both take them (strict key match)."""
@@ -71,16 +71,16 @@ class Model:
 
     def save_weights(self, directory):
         """Write the EMA flow network as `flownet.pkl` in the released (DDP-prefixed) format."""
-        state = {'module.' + k: v for k, v in self.flownet.state_dict().items()}
+        state = {'module.' + k: v for k, v in self.ema_flownet.state_dict().items()}
         tmp = os.path.join(directory, WEIGHTS_NAME + '.tmp')
         torch.save(state, tmp)
         os.replace(tmp, os.path.join(directory, WEIGHTS_NAME))
 
-    def encode_loss(self, X, Y):
+    def encoder_loss(self, prediction, target):
         loss = 0
-        X = self.encode_target(X, True)
-        Y = self.encode_target(Y, True)
-        for x, y in zip(X, Y):
+        pred_features = self.ema_encoder(prediction, feat=True)
+        target_features = self.ema_encoder(target, feat=True)
+        for x, y in zip(pred_features, target_features):
             loss += (x - y.detach()).abs().mean()
         return loss
 
@@ -103,8 +103,8 @@ class Model:
         loss_encode = 0
         for i in range(len(out.merged)):
             loss_encode *= cfg['encode_decay']
-            loss_encode += self.encode_loss(out.merged[i], gt)
-        loss_encode += self.encode_loss(out.teacher_merged[0], gt) + self.encode_loss(
+            loss_encode += self.encoder_loss(out.merged[i], gt)
+        loss_encode += self.encoder_loss(out.teacher_merged[0], gt) + self.encoder_loss(
             out.teacher_merged[1], gt
         )
         loss_encode *= cfg['encode_weight']
@@ -128,10 +128,10 @@ class Model:
                 vgg, gram = self.vgg(out.merged[-1], gt)
             final_terms = {'loss_vgg': vgg, 'loss_gram': gram}
             feature_loss = vgg + loss_encode + gram
-        loss_ssim = -self.ss(out.merged[-1], gt) * cfg['ssim_weight']
+        loss_ssim = -self.ssim(out.merged[-1], gt) * cfg['ssim_weight']
         aux_terms = {}
         for i in auxiliary:
-            ssim = -self.ss(out.merged[i], gt) * cfg['ssim_weight']
+            ssim = -self.ssim(out.merged[i], gt) * cfg['ssim_weight']
             aux_terms[i] = (perceptual[i] + ssim) * cfg['aux_perceptual_weight']
         total = feature_loss + loss_tea + loss_cons + loss_l1 + loss_ssim + out.loss_time
         if aux_terms:
@@ -166,33 +166,33 @@ class Model:
 
     def update(self, imgs, gt, timestep, learning_rate, cons_scale=1.0):
         """One optimiser step on a batch (imgs = cat(img0, img1), timestep shape [B,1,1,1])."""
-        for param_group in self.optimG.param_groups:
+        for param_group in self.optimizer.param_groups:
             param_group['lr'] = learning_rate
-        self.flownet_update.train()
+        self.wrapped_student.train()
         scale = self.draw_scale()
         use_pred_time = bool(
             np.random.uniform(0, 1) < self.recipe['student_scale']['pred_time_prob']
         )
         extra = {'n_extra': self.draw_extra()} if 'train_extra' in self.recipe['arch'] else {}
-        out = self.flownet_update(
+        out = self.wrapped_student(
             torch.cat((imgs, gt), 1), timestep, scale=scale, use_pred_time=use_pred_time, **extra
         )
         losses = self.losses(out, gt, cons_scale)
-        self.optimG.zero_grad()
+        self.optimizer.zero_grad()
         self.accelerator.backward(losses['total'])
         grad_norm = self.accelerator.clip_grad_norm_(
-            self.flownet_update.parameters(), self.recipe['optim']['grad_clip']
+            self.wrapped_student.parameters(), self.recipe['optim']['grad_clip']
         )
         # DDP all-reduces the gradients, so every rank sees the same norm and skips together. A
         # non-finite gradient would turn the weights and both EMA copies into NaN for good.
         skipped = ~torch.isfinite(grad_norm)
         if skipped.item():
-            self.optimG.zero_grad()
+            self.optimizer.zero_grad()
         else:
-            self.optimG.step()
+            self.optimizer.step()
             tau = self.recipe['optim']['ema_tau']
-            soft_update(self.encode_target, self.student.encode, tau)
-            soft_update(self.flownet, self.student, tau)
+            soft_update(self.ema_encoder, self.student.encode, tau)
+            soft_update(self.ema_flownet, self.student, tau)
         flow_abs_max = torch.stack([f.detach().abs().max() for f in out.flow_list]).max()
         self.add_window_stats(grad_norm.detach(), flow_abs_max, skipped)
         info = {k: v.detach() for k, v in losses.items()}
@@ -223,8 +223,8 @@ class Model:
 
     @torch.no_grad()
     def evaluation_output(self, imgs, gt, timestep, scale=None):
-        self.flownet.eval()
+        self.ema_flownet.eval()
         scale = self.recipe['student_scale']['default'] if scale is None else scale
-        out = self.flownet(torch.cat((imgs, gt), 1), timestep, scale=scale, use_pred_time=False)
+        out = self.ema_flownet(torch.cat((imgs, gt), 1), timestep, scale=scale, use_pred_time=False)
         losses = self.losses(out, gt)
         return out, losses

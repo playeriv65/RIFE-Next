@@ -1,10 +1,11 @@
 """Network and encoder construction from a recipe's `[arch]` table (one switch: `candidate`)."""
 
-from model.flownet import FlownetCas, Head
-from model.light_arch import CANDIDATES, Encoder, LightCas
+from model.flownet import Encoder, FlowNetCascade
+from model.light_arch import CANDIDATES, LightCascade
+from model.light_arch import Encoder as LightEncoder
 from model.lowres_arch import CANDIDATES as LOWRES
 from model.lowres_arch import Encoder as LowResEncoder
-from model.lowres_arch import LowResCas
+from model.lowres_arch import LowResCascade
 
 
 def _light_cfg(arch):
@@ -15,17 +16,17 @@ def _light_cfg(arch):
 
 
 def build_flownet(recipe):
-    """Training graph: the released `FlownetCas`, `LightCas` when `[arch] candidate` names a light candidate
-    (`model.light_arch.CANDIDATES`), `LowResCas` for a low-resolution candidate (`model.lowres_arch.CANDIDATES`)."""
+    """Training graph: the released `FlowNetCascade`, `LightCascade` when `[arch] candidate` names a light candidate
+    (`model.light_arch.CANDIDATES`), `LowResCascade` for a low-resolution candidate (`model.lowres_arch.CANDIDATES`)."""
     arch = recipe['arch']
     cons = recipe['loss']['cons_weight']
     if arch.get('candidate') in LOWRES:
-        return LowResCas(
+        return LowResCascade(
             LOWRES[arch['candidate']], teacher_width=arch['teacher_width'], cons_weight=cons
         )
     if 'candidate' in arch:
-        return LightCas(_light_cfg(arch), teacher_width=arch['teacher_width'], cons_weight=cons)
-    return FlownetCas(
+        return LightCascade(_light_cfg(arch), teacher_width=arch['teacher_width'], cons_weight=cons)
+    return FlowNetCascade(
         widths=arch['widths'],
         teacher_width=arch['teacher_width'],
         cons_weight=cons,
@@ -38,4 +39,4 @@ def build_encoder(recipe):
     arch = recipe['arch']
     if arch.get('candidate') in LOWRES:
         return LowResEncoder(LOWRES[arch['candidate']])
-    return Encoder(_light_cfg(arch)) if 'candidate' in arch else Head()
+    return LightEncoder(_light_cfg(arch)) if 'candidate' in arch else Encoder()

@@ -19,7 +19,7 @@ from torch.utils.tensorboard import SummaryWriter
 from dataset import FrameDataset, MixSampler, parse_mix
 from model.recipe import cons_scale, learning_rate, load_recipe, plan_length
 from model.review import TrainingReview
-from model.trainer import WEIGHTS_NAME, Model
+from model.trainer import WEIGHTS_NAME, Trainer
 
 CKPT_DIR = 'checkpoints'
 LATEST = 'latest'
@@ -200,7 +200,7 @@ def validation_generator(seed, epoch, previous_interval, terminal):
 
 
 @torch.no_grad()
-def evaluate(model, val_data, lpips_fn, milo_fn, accelerator, step, epoch, writer):
+def evaluate(trainer, val_data, lpips_fn, milo_fn, accelerator, step, epoch, writer):
     """Held-out loss terms, PSNR and LPIPS(alex) of the EMA flow network, sharded over ranks."""
     start = time.time()
     names = None
@@ -212,7 +212,7 @@ def evaluate(model, val_data, lpips_fn, milo_fn, accelerator, step, epoch, write
     review_metrics = getattr(args, 'review_metrics', hasattr(val_data, 'dataset'))
     for data in val_data:
         imgs, gt, timestep = to_batch(data, accelerator.device)
-        out, losses = model.evaluation_output(imgs, gt, timestep)
+        out, losses = trainer.evaluation_output(imgs, gt, timestep)
         pred, tea = out.merged[-1], out.teacher_merged[0]
         if names is None:
             names = list(losses)
@@ -287,7 +287,7 @@ def evaluate(model, val_data, lpips_fn, milo_fn, accelerator, step, epoch, write
         if publish_command or getattr(args, 'review_render', False):
             from model.review import publish_in_background
 
-            root = render_review(args.log_dir, model, dataset, manifest)
+            root = render_review(args.log_dir, trainer, dataset, manifest)
             if publish_command:
                 publish_in_background(root, publish_command)
     metrics['wall_time'] = time.time()
@@ -299,7 +299,7 @@ def evaluate(model, val_data, lpips_fn, milo_fn, accelerator, step, epoch, write
             writer.add_scalar(f'eval/{k}', v, step)
 
 
-def train(model, accelerator, recipe):
+def train(trainer, accelerator, recipe):
     main = accelerator.is_main_process
     writer = SummaryWriter(os.path.join(args.log_dir, 'tensorboard')) if main else None
     mix = parse_mix(args.datasets)
@@ -372,15 +372,15 @@ def train(model, accelerator, recipe):
                 '--extend_from_epoch requires the completed prior checkpoint in --log_dir'
             )
         if args.init_weights:
-            model.load_weights(args.init_weights)
-        evaluate(model, val_data, lpips_fn, milo_fn, accelerator, 0, 0, writer)
+            trainer.load_weights(args.init_weights)
+        evaluate(trainer, val_data, lpips_fn, milo_fn, accelerator, 0, 0, writer)
     review = None
     if main and args.review_fixture and args.review_interval:
         review = TrainingReview(
             args.log_dir, args.review_fixture, args.review_interval, args.review_publish_command
         )
         review.snapshot(
-            model.flownet,
+            trainer.ema_flownet,
             accelerator.device,
             recipe['student_scale']['default'],
             state.epoch,
@@ -436,7 +436,7 @@ def train(model, accelerator, recipe):
                 args.lr_peak,
                 args.warmup_steps,
             )
-            _, info = model.update(imgs, gt, timestep, lr, cons_scale(recipe, step))
+            _, info = trainer.update(imgs, gt, timestep, lr, cons_scale(recipe, step))
             step += 1
             if info['skipped'].item():
                 skipped_in_a_row += 1
@@ -454,7 +454,7 @@ def train(model, accelerator, recipe):
                     )
             else:
                 skipped_in_a_row = 0
-            window = model.take_window_stats() if step % args.log_interval == 0 else None
+            window = trainer.take_window_stats() if step % args.log_interval == 0 else None
             if step % args.log_interval == 0:
                 vals = {k: v.item() for k, v in info.items() if k != 'skipped'}
                 now = time.time()
@@ -491,9 +491,9 @@ def train(model, accelerator, recipe):
             val_data.generator = validation_generator(
                 args.seed, epoch + 1, args.eval_rng_interval, epoch + 1 == epochs or stopping
             )
-            evaluate(model, val_data, lpips_fn, milo_fn, accelerator, step, epoch + 1, writer)
+            evaluate(trainer, val_data, lpips_fn, milo_fn, accelerator, step, epoch + 1, writer)
         if main:
-            model.save_weights(args.log_dir)
+            trainer.save_weights(args.log_dir)
             archive_ema(epoch + 1, step)
             if args.proxy_gpu is not None:
                 proxy = launch_proxy(epoch + 1, step, proxy)
@@ -501,7 +501,7 @@ def train(model, accelerator, recipe):
         save_checkpoint(accelerator, state)
         if review:
             review.snapshot(
-                model.flownet,
+                trainer.ema_flownet,
                 accelerator.device,
                 recipe['student_scale']['default'],
                 state.epoch,
@@ -716,6 +716,6 @@ if __name__ == '__main__':
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
     torch.backends.cudnn.benchmark = True
-    model = Model(recipe, accelerator)
-    train(model, accelerator, recipe)
+    trainer = Trainer(recipe, accelerator)
+    train(trainer, accelerator, recipe)
     accelerator.end_training()

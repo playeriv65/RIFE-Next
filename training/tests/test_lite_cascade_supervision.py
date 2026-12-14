@@ -6,8 +6,8 @@ import pytest
 import torch
 from torch import nn
 
-from model.flownet import FlownetCas, FlownetOutput
-from model.trainer import Model
+from model.flownet import FlowNetCascade, FlowNetOutput
+from model.trainer import Trainer
 from model.vgg import VGGPerceptualLoss
 from train import parse_args
 
@@ -28,8 +28,8 @@ def test_eval_blocks_cli(monkeypatch, capsys):
 
 def small_pair():
     x = torch.rand(1, 9, 32, 64, generator=torch.Generator().manual_seed(4))
-    full = FlownetCas(WIDTHS, 8)
-    levels = FlownetCas(WIDTHS, 8, cascade='level_res')
+    full = FlowNetCascade(WIDTHS, 8)
+    levels = FlowNetCascade(WIDTHS, 8, cascade='level_res')
     levels.load_state_dict(full.state_dict(), strict=True)
     return x, full, levels
 
@@ -87,23 +87,23 @@ def test_added_stage_supervision_has_gradient_only_at_selected_outputs():
             self.vgg = ToyPerceptual()
 
         @staticmethod
-        def ss(x, y):
+        def ssim(x, y):
             return 1 - ((x - y) ** 2).mean()
 
         @staticmethod
-        def encode_loss(x, y):
+        def encoder_loss(x, y):
             return (x - y).abs().mean()
 
     gt = torch.rand((1, 3, 8, 8))
     frames = [torch.rand_like(gt).requires_grad_() for _ in range(7)]
     zero = torch.tensor(0.0)
-    out = FlownetOutput(
+    out = FlowNetOutput(
         [torch.zeros((1, 4, 8, 8))] * 5, zero, frames[:5], frames[5:], [], zero, zero
     )
     trainer = ToyTrainer()
-    base = Model.losses(trainer, out, gt)
+    base = Trainer.losses(trainer, out, gt)
     trainer.recipe['loss'].update(aux_perceptual_blocks=[2, 3], aux_perceptual_weight=0.25)
-    aux = Model.losses(trainer, out, gt)
+    aux = Trainer.losses(trainer, out, gt)
     for k in base.keys() - {'total'}:
         torch.testing.assert_close(base[k], aux[k], rtol=0, atol=0)
     extra = aux['loss_aux_block2'] + aux['loss_aux_block3']

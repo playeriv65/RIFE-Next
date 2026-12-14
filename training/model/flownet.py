@@ -28,7 +28,7 @@ def conv(in_planes, out_planes, kernel_size=3, stride=1, padding=1, dilation=1):
     )
 
 
-class Head(nn.Module):
+class Encoder(nn.Module):
     """Per-image feature encoder (4 channels at full resolution)."""
 
     def __init__(self):
@@ -63,7 +63,7 @@ class ResConv(nn.Module):
         return self.relu(self.conv(x) * self.beta + x)
 
 
-class Flownet(nn.Module):
+class IFBlock(nn.Module):
     """One refinement block: flow (4), mask (1) and confidence/feature (8) maps."""
 
     def __init__(self, in_planes, c=64):
@@ -95,7 +95,7 @@ class Flownet(nn.Module):
         return flow, mask, conf
 
 
-class FlownetOutput(NamedTuple):
+class FlowNetOutput(NamedTuple):
     flow_list: list
     mask: torch.Tensor  # sigmoid mask of the last block
     merged: list  # per-block blended frames
@@ -246,12 +246,12 @@ def finish_cascade(
     if has_gt:
         timestep_label = timestep_label.mean(3, True).mean(2, True)
         loss_time = (((pred_time - timestep_label) ** 2) * (timestep_label != 0.5).float()).mean()
-    return FlownetOutput(
+    return FlowNetOutput(
         flow_list, mask_out[-1], merged, teacher_list, flow_list_teacher, loss_cons, loss_time
     )
 
 
-class FlownetCas(nn.Module):
+class FlowNetCascade(nn.Module):
     def __init__(
         self, widths=(192, 128, 96, 64, 24), teacher_width=64, cons_weight=0.005, cascade='full'
     ):
@@ -260,13 +260,13 @@ class FlownetCas(nn.Module):
             raise ValueError(f'unknown cascade {cascade!r}')
         self.cons_weight = cons_weight
         self.cascade = cascade
-        self.block0 = Flownet(7 + 8, c=widths[0])
-        self.block1 = Flownet(8 + 4 + 8 + 8, c=widths[1])
-        self.block2 = Flownet(8 + 4 + 8 + 8, c=widths[2])
-        self.block3 = Flownet(8 + 4 + 8 + 8, c=widths[3])
-        self.block4 = Flownet(8 + 4 + 8 + 8, c=widths[4])
-        self.encode = Head()
-        self.teacher = Flownet(teacher_in_planes(4), c=teacher_width)
+        self.block0 = IFBlock(7 + 8, c=widths[0])
+        self.block1 = IFBlock(8 + 4 + 8 + 8, c=widths[1])
+        self.block2 = IFBlock(8 + 4 + 8 + 8, c=widths[2])
+        self.block3 = IFBlock(8 + 4 + 8 + 8, c=widths[3])
+        self.block4 = IFBlock(8 + 4 + 8 + 8, c=widths[4])
+        self.encode = Encoder()
+        self.teacher = IFBlock(teacher_in_planes(4), c=teacher_width)
         self.caltime = make_caltime(4)
 
     @staticmethod
