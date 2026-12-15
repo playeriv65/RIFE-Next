@@ -253,13 +253,19 @@ def finish_cascade(
 
 class FlowNetCascade(nn.Module):
     def __init__(
-        self, widths=(192, 128, 96, 64, 24), teacher_width=64, cons_weight=0.005, cascade='full'
+        self,
+        widths=(192, 128, 96, 64, 24),
+        teacher_width=64,
+        cons_weight=0.005,
+        cascade='full',
+        residual_mask=False,
     ):
         super().__init__()
         if cascade not in ('full', 'level_res'):
             raise ValueError(f'unknown cascade {cascade!r}')
         self.cons_weight = cons_weight
         self.cascade = cascade
+        self.residual_mask = residual_mask
         self.block0 = IFBlock(7 + 8, c=widths[0])
         self.block1 = IFBlock(8 + 4 + 8 + 8, c=widths[1])
         self.block2 = IFBlock(8 + 4 + 8 + 8, c=widths[2])
@@ -300,9 +306,12 @@ class FlowNetCascade(nn.Module):
                 )
                 raw = block.decode(inputs)
                 flow = flow + raw[:, :4] * s
-            state = torch.cat((flow, raw[:, 4:]), 1)
+            mask = raw[:, 4:5]
+            if self.residual_mask and state is not None:
+                mask = state[:, 4:5] + mask
+            state = torch.cat((flow, mask, raw[:, 5:]), 1)
             flows.append(flow)
-            masks.append(raw[:, 4:5])
+            masks.append(mask)
             feats.append(raw[:, 5:])
         return flows, masks, feats
 
@@ -350,7 +359,7 @@ class FlowNetCascade(nn.Module):
             warped_f0, warped_f1 = warp(f0, flow[:, :2]), warp(f1, flow[:, 2:])
         for i, block in enumerate(stu if self.cascade == 'full' else ()):
             if flow is not None:
-                flow_d, mask, feat = block(
+                flow_d, mask_out, feat = block(
                     torch.cat(
                         (warped_img0, warped_img1, warped_f0, warped_f1, timestep, mask, feat), 1
                     ),
@@ -358,6 +367,7 @@ class FlowNetCascade(nn.Module):
                     scale=scale[i],
                 )
                 flow = flow + flow_d
+                mask = mask + mask_out if self.residual_mask else mask_out
             else:
                 flow, mask, feat = block(
                     torch.cat((img0, img1, f0, f1, timestep), 1), None, scale=scale[i]

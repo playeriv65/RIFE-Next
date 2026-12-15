@@ -20,6 +20,11 @@ def build_flownet(recipe):
     (`model.light_arch.CANDIDATES`), `LowResCascade` for a low-resolution candidate (`model.lowres_arch.CANDIDATES`)."""
     arch = recipe['arch']
     cons = recipe['loss']['cons_weight']
+    residual_mask = arch.get('residual_mask', False)
+    if not isinstance(residual_mask, bool):
+        raise TypeError('arch.residual_mask must be a boolean')
+    if residual_mask and 'candidate' in arch:
+        raise ValueError('residual_mask requires FlowNetCascade')
     if arch.get('candidate') in LOWRES:
         return LowResCascade(
             LOWRES[arch['candidate']], teacher_width=arch['teacher_width'], cons_weight=cons
@@ -31,6 +36,7 @@ def build_flownet(recipe):
         teacher_width=arch['teacher_width'],
         cons_weight=cons,
         cascade=arch.get('cascade', 'full'),
+        residual_mask=residual_mask,
     )
 
 
