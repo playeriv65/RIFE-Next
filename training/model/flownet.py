@@ -28,19 +28,30 @@ def conv(in_planes, out_planes, kernel_size=3, stride=1, padding=1, dilation=1):
     )
 
 
-class Encoder(nn.Module):
-    """Per-image feature encoder (4 channels at full resolution)."""
+LUMA_BGR = (0.0722, 0.7152, 0.2126)  # BT.709, in the channel order of the training frames
 
-    def __init__(self):
+
+def luma(x):
+    """Y plane [B, 1, H, W] of BGR frames [B, 3, H, W]."""
+    b, g, r = x.split(1, 1)
+    return LUMA_BGR[0] * b + LUMA_BGR[1] * g + LUMA_BGR[2] * r
+
+
+class Encoder(nn.Module):
+    """Per-image feature encoder (4 channels at full resolution). With `luma_input` it reads only
+    the Y plane of the BGR frame it is given."""
+
+    def __init__(self, luma_input=False):
         super().__init__()
-        self.cnn0 = nn.Conv2d(3, 16, 3, 2, 1)
+        self.luma_input = luma_input
+        self.cnn0 = nn.Conv2d(1 if luma_input else 3, 16, 3, 2, 1)
         self.cnn1 = nn.Conv2d(16, 16, 3, 1, 1)
         self.cnn2 = nn.Conv2d(16, 16, 3, 1, 1)
         self.cnn3 = nn.ConvTranspose2d(16, 4, 4, 2, 1)
         self.relu = nn.LeakyReLU(0.2, True)
 
     def forward(self, x, feat=False):
-        x0 = self.cnn0(x)
+        x0 = self.cnn0(luma(x) if self.luma_input else x)
         x = self.relu(x0)
         x1 = self.cnn1(x)
         x = self.relu(x1)
@@ -259,21 +270,31 @@ class FlowNetCascade(nn.Module):
         cons_weight=0.005,
         cascade='full',
         residual_mask=False,
+        luma_input=False,
     ):
+        """`luma_input`: the encoder and the student blocks see only the Y plane of the frames; the
+        blended output, the gt-guided teacher and the time predictor stay in color."""
         super().__init__()
         if cascade not in ('full', 'level_res'):
             raise ValueError(f'unknown cascade {cascade!r}')
         self.cons_weight = cons_weight
         self.cascade = cascade
         self.residual_mask = residual_mask
-        self.block0 = IFBlock(7 + 8, c=widths[0])
-        self.block1 = IFBlock(8 + 4 + 8 + 8, c=widths[1])
-        self.block2 = IFBlock(8 + 4 + 8 + 8, c=widths[2])
-        self.block3 = IFBlock(8 + 4 + 8 + 8, c=widths[3])
-        self.block4 = IFBlock(8 + 4 + 8 + 8, c=widths[4])
-        self.encode = Encoder()
+        self.luma_input = luma_input
+        self.image_channels = 1 if luma_input else 3
+        pair = 2 * self.image_channels
+        self.block0 = IFBlock(pair + 1 + 8, c=widths[0])
+        self.block1 = IFBlock(pair + 2 + 4 + 8 + 8, c=widths[1])
+        self.block2 = IFBlock(pair + 2 + 4 + 8 + 8, c=widths[2])
+        self.block3 = IFBlock(pair + 2 + 4 + 8 + 8, c=widths[3])
+        self.block4 = IFBlock(pair + 2 + 4 + 8 + 8, c=widths[4])
+        self.encode = Encoder(luma_input)
         self.teacher = IFBlock(teacher_in_planes(4), c=teacher_width)
         self.caltime = make_caltime(4)
+
+    def block_image(self, img):
+        """What the student blocks see of a BGR frame."""
+        return luma(img) if self.luma_input else img
 
     @staticmethod
     def resize(x, size):
@@ -284,8 +305,9 @@ class FlowNetCascade(nn.Module):
     def level_res(self, blocks, scale, img0, img1, f0, f1, timestep):
         """Keep the refinement state on the current grid, with flow in full-frame pixels."""
         h, w = img0.shape[-2:]
-        source0 = torch.cat((img0, f0), 1)
-        source1 = torch.cat((img1, f1), 1)
+        c = self.image_channels
+        source0 = torch.cat((self.block_image(img0), f0), 1)
+        source1 = torch.cat((self.block_image(img1), f1), 1)
         flows, masks, feats = [], [], []
         state = None
         for block, s in zip(blocks, scale):
@@ -293,7 +315,7 @@ class FlowNetCascade(nn.Module):
             a, b = self.resize(source0, size), self.resize(source1, size)
             t = self.resize(timestep, size)
             if state is None:
-                raw = block.decode(torch.cat((a[:, :3], b[:, :3], a[:, 3:], b[:, 3:], t), 1))
+                raw = block.decode(torch.cat((a[:, :c], b[:, :c], a[:, c:], b[:, c:], t), 1))
                 flow = raw[:, :4] * s
             else:
                 state = self.resize(state, size)
@@ -302,7 +324,7 @@ class FlowNetCascade(nn.Module):
                 a = warp(a, local_flow[:, :2])
                 b = warp(b, local_flow[:, 2:])
                 inputs = torch.cat(
-                    (a[:, :3], b[:, :3], a[:, 3:], b[:, 3:], t, state[:, 4:], local_flow), 1
+                    (a[:, :c], b[:, :c], a[:, c:], b[:, c:], t, state[:, 4:], local_flow), 1
                 )
                 raw = block.decode(inputs)
                 flow = flow + raw[:, :4] * s
@@ -361,7 +383,16 @@ class FlowNetCascade(nn.Module):
             if flow is not None:
                 flow_d, mask_out, feat = block(
                     torch.cat(
-                        (warped_img0, warped_img1, warped_f0, warped_f1, timestep, mask, feat), 1
+                        (
+                            self.block_image(warped_img0),
+                            self.block_image(warped_img1),
+                            warped_f0,
+                            warped_f1,
+                            timestep,
+                            mask,
+                            feat,
+                        ),
+                        1,
                     ),
                     flow,
                     scale=scale[i],
@@ -370,7 +401,11 @@ class FlowNetCascade(nn.Module):
                 mask = mask + mask_out if self.residual_mask else mask_out
             else:
                 flow, mask, feat = block(
-                    torch.cat((img0, img1, f0, f1, timestep), 1), None, scale=scale[i]
+                    torch.cat(
+                        (self.block_image(img0), self.block_image(img1), f0, f1, timestep), 1
+                    ),
+                    None,
+                    scale=scale[i],
                 )
             mask_list.append(mask)
             flow_list.append(flow)

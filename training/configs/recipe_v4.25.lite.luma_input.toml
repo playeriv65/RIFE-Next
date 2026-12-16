@@ -1,0 +1,5 @@
+base = "recipe_v4.25.lite.stage_vgg_gram.toml"
+
+[arch]
+# Encoder and student blocks see only the BT.709 Y plane. Output, teacher and losses keep color.
+luma_input = true
