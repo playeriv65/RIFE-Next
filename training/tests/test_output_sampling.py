@@ -37,6 +37,16 @@ def test_catmull_rom_weights_and_gradient():
     torch.testing.assert_close(flow.grad[:, 0, :, 1:-2], torch.full((1, 12, 13), 3 / 20))
 
 
+def test_catmull_rom_gradcheck():
+    """Includes samples past the border and overshoot that is clipped."""
+    g = torch.Generator().manual_seed(0)
+    image = torch.rand(2, 3, 6, 7, generator=g, dtype=torch.float64).round()
+    flow = torch.randn(2, 2, 6, 7, generator=g, dtype=torch.float64) * 4
+    out = warp_catmull_rom(image, flow)
+    assert (out == 0).any() and (out == 1).any()
+    assert torch.autograd.gradcheck(lambda f: warp_catmull_rom(image, f), flow.requires_grad_())
+
+
 @pytest.mark.parametrize('cascade', ['full', 'level_res'])
 def test_only_the_blended_frames_change(cascade):
     recipe = load_recipe(CONFIGS / 'recipe_v4.25.lite.luma_input.catmull_rom.toml')
