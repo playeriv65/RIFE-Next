@@ -26,6 +26,9 @@ def build_flownet(recipe):
             raise TypeError(f'arch.{key} must be a boolean')
         if value and 'candidate' in arch:
             raise ValueError(f'{key} requires FlowNetCascade')
+    output_sampling = arch.get('output_sampling', 'bilinear')
+    if output_sampling != 'bilinear' and 'candidate' in arch:
+        raise ValueError('output_sampling requires FlowNetCascade')
     if arch.get('candidate') in LOWRES:
         return LowResCascade(
             LOWRES[arch['candidate']], teacher_width=arch['teacher_width'], cons_weight=cons
@@ -37,6 +40,7 @@ def build_flownet(recipe):
         teacher_width=arch['teacher_width'],
         cons_weight=cons,
         cascade=arch.get('cascade', 'full'),
+        output_sampling=output_sampling,
         **switches,
     )
 

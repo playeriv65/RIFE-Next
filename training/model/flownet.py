@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from model.warplayer import warp
+from model.warplayer import OUTPUT_WARPS, warp
 
 
 def conv(in_planes, out_planes, kernel_size=3, stride=1, padding=1, dilation=1):
@@ -176,8 +176,8 @@ def finish_cascade(
     flow consistency and time predictor losses.
 
     `flow_list[i]` = accumulated flow after block i, `mask_list[i]` its mask logits, `feat_list[i]`
-    its first feat channel, all at full resolution; `warped[i]` = (img0, img1) warped by block i's
-    flow; `warped_feats` = (f0, f1) warped by the last flow at full resolution; `last_feat` = the last
+    its first feat channel, all at full resolution; `warped[i]` = (img0, img1) sampled for the output
+    with block i's flow, `warp_fn` does the same for the teachers; `warped_feats` = (f0, f1) warped by the last flow at full resolution; `last_feat` = the last
     block's 8 feat channels. Without gt (inference, `gt.shape[1] == 0`) only the blended frames form.
     """
     has_gt = gt.shape[1] == 3
@@ -271,9 +271,12 @@ class FlowNetCascade(nn.Module):
         cascade='full',
         residual_mask=False,
         luma_input=False,
+        output_sampling='bilinear',
     ):
         """`luma_input`: the encoder and the student blocks see only the Y plane of the frames; the
-        blended output, the gt-guided teacher and the time predictor stay in color."""
+        blended output, the gt-guided teacher and the time predictor stay in color.
+        `output_sampling`: how the blended frames of every block and both teachers sample the input
+        frames ('bilinear' or 'catmull_rom'). The warps a block reads are always bilinear."""
         super().__init__()
         if cascade not in ('full', 'level_res'):
             raise ValueError(f'unknown cascade {cascade!r}')
@@ -281,6 +284,7 @@ class FlowNetCascade(nn.Module):
         self.cascade = cascade
         self.residual_mask = residual_mask
         self.luma_input = luma_input
+        self.output_warp = OUTPUT_WARPS[output_sampling]
         self.image_channels = 1 if luma_input else 3
         pair = 2 * self.image_channels
         self.block0 = IFBlock(pair + 1 + 8, c=widths[0])
@@ -376,7 +380,10 @@ class FlowNetCascade(nn.Module):
             mask_list = [self.resize(m, size) for m in masks]
             feat_list = [self.resize(f[:, :1], size) for f in feats]
             feat = self.resize(feats[-1], size)
-            warped = [(warp(img0, f[:, :2]), warp(img1, f[:, 2:])) for f in flow_list]
+            warped = [
+                (self.output_warp(img0, f[:, :2]), self.output_warp(img1, f[:, 2:]))
+                for f in flow_list
+            ]
             flow = flow_list[-1]
             warped_f0, warped_f1 = warp(f0, flow[:, :2]), warp(f1, flow[:, 2:])
         for i, block in enumerate(stu if self.cascade == 'full' else ()):
@@ -414,11 +421,15 @@ class FlowNetCascade(nn.Module):
             warped_img1 = warp(img1, flow[:, 2:4])
             warped_f0 = warp(f0, flow[:, :2])
             warped_f1 = warp(f1, flow[:, 2:4])
-            warped.append((warped_img0, warped_img1))
+            warped.append(
+                (warped_img0, warped_img1)
+                if self.output_warp is warp
+                else (self.output_warp(img0, flow[:, :2]), self.output_warp(img1, flow[:, 2:4]))
+            )
         return finish_cascade(
             self.teacher,
             self.cons_weight,
-            warp,
+            self.output_warp,
             img0,
             img1,
             gt,
