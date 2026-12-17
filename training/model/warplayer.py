@@ -26,46 +26,56 @@ def warp(tenInput, tenFlow):
 
 
 def catmull_rom_weights(t):
-    """Weights [B, 4, H, W] of the pixels at -1, 0, 1, 2 for a fraction t in [0, 1), and their derivatives in t."""
+    """Weights of the pixels at -1, 0, 1, 2 for a fraction t in [0, 1), and their derivatives in t."""
     u = 1 - t
     w0, w1, w3 = -0.5 * t * u * u, 1 + t * t * (1.5 * t - 2.5), -0.5 * t * t * u
     d0, d1, d3 = -0.5 * u * (1 - 3 * t), t * (4.5 * t - 5), -0.5 * t * (2 - 3 * t)
-    return torch.stack((w0, w1, 1 - w0 - w1 - w3, w3), 1), torch.stack(
-        (d0, d1, -d0 - d1 - d3, d3), 1
-    )
+    return (w0, w1, 1 - w0 - w1 - w3, w3), (d0, d1, -d0 - d1 - d3, d3)
+
+
+@torch.compile
+def _catmull_rom_sample(image, flow):
+    """The sampled frames [B, C, H, W] and their derivatives in the x and y flow. Compiled because the 16 pixels of
+    every sample would otherwise each be written out as a separate map."""
+    b, c, h, w = image.shape
+    rows = torch.arange(h, device=flow.device, dtype=flow.dtype).view(1, h, 1)
+    cols = torch.arange(w, device=flow.device, dtype=flow.dtype).view(1, 1, w)
+    x, y = cols + flow[:, 0], rows + flow[:, 1]
+    inside_x = ((x >= 0) & (x <= w - 1))[:, None]
+    inside_y = ((y >= 0) & (y <= h - 1))[:, None]
+    x, y = x.clamp(0, w - 1), y.clamp(0, h - 1)
+    x0, y0 = x.floor(), y.floor()
+    wx, dx = catmull_rom_weights((x - x0)[:, None])
+    wy, dy = catmull_rom_weights((y - y0)[:, None])
+    x0, y0 = x0.long(), y0.long()
+    pixels = image.flatten(2)
+    out = slope_x = slope_y = 0
+    for j in range(4):
+        row = (y0 + j - 1).clamp(0, h - 1) * w
+        line = line_dx = 0
+        for i in range(4):
+            index = (row + (x0 + i - 1).clamp(0, w - 1)).view(b, 1, -1).expand(b, c, -1)
+            pixel = pixels.gather(2, index).view(b, c, h, w)
+            line = line + pixel * wx[i]
+            line_dx = line_dx + pixel * dx[i]
+        out = out + line * wy[j]
+        slope_x = slope_x + line_dx * wy[j]
+        slope_y = slope_y + line * dy[j]
+    kept = (out >= 0) & (out <= 1)
+    return out.clamp(0, 1), slope_x * (kept & inside_x), slope_y * (kept & inside_y)
 
 
 class _CatmullRom(torch.autograd.Function):
-    """The flow derivatives are computed with the 16 pixels of the forward pass, so that the backward pass keeps two
-    maps of the output size instead of the pixels, indices and weights."""
+    """Keeps only the flow derivatives for the backward pass."""
 
     @staticmethod
     def forward(ctx, image, flow):
         if ctx.needs_input_grad[0]:
             raise ValueError('warp_catmull_rom has no gradient for the image')
-        b, c, h, w = image.shape
-        rows = torch.arange(h, device=flow.device, dtype=flow.dtype).view(1, h, 1)
-        cols = torch.arange(w, device=flow.device, dtype=flow.dtype).view(1, 1, w)
-        x, y = cols + flow[:, 0], rows + flow[:, 1]
-        inside = torch.stack(((x >= 0) & (x <= w - 1), (y >= 0) & (y <= h - 1)), 1)
-        x, y = x.clamp(0, w - 1), y.clamp(0, h - 1)
-        x0, y0 = x.floor(), y.floor()
-        (wx, dx), (wy, dy) = catmull_rom_weights(x - x0), catmull_rom_weights(y - y0)
-        taps = torch.arange(-1, 3, device=flow.device).view(1, 4, 1, 1)
-        col = (x0.long()[:, None] + taps).clamp(0, w - 1)
-        row = (y0.long()[:, None] + taps).clamp(0, h - 1) * w
-        index = (row[:, :, None] + col[:, None]).view(b, 1, -1).expand(b, c, -1)
-        pixels = image.flatten(2).gather(2, index).view(b, c, 4, 4, h, w)
-        lines = (pixels * wx[:, None, None]).sum(3)
-        out = (lines * wy[:, None]).sum(2)
+        out, *slopes = _catmull_rom_sample(image, flow)
         if ctx.needs_input_grad[1]:
-            kept = (out >= 0) & (out <= 1)
-            slope_x = ((pixels * dx[:, None, None]).sum(3) * wy[:, None]).sum(2)
-            slope_y = (lines * dy[:, None]).sum(2)
-            ctx.save_for_backward(
-                slope_x * (kept & inside[:, :1]), slope_y * (kept & inside[:, 1:])
-            )
-        return out.clamp(0, 1)
+            ctx.save_for_backward(*slopes)
+        return out
 
     @staticmethod
     def backward(ctx, grad):
