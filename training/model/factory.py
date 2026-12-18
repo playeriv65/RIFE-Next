@@ -1,5 +1,6 @@
 """Network and encoder construction from a recipe's `[arch]` table (one switch: `candidate`)."""
 
+from model.feature_pyramid import FeaturePyramidNet, PyramidEncoder
 from model.flownet import Encoder, FlowNetCascade
 from model.light_arch import CANDIDATES, LightCascade
 from model.light_arch import Encoder as LightEncoder
@@ -20,7 +21,9 @@ def build_flownet(recipe):
     (`model.light_arch.CANDIDATES`), `LowResCascade` for a low-resolution candidate (`model.lowres_arch.CANDIDATES`)."""
     arch = recipe['arch']
     cons = recipe['loss']['cons_weight']
-    switches = {key: arch.get(key, False) for key in ('residual_mask', 'luma_input')}
+    switches = {
+        key: arch.get(key, False) for key in ('residual_mask', 'luma_input', 'feature_pyramid')
+    }
     for key, value in switches.items():
         if not isinstance(value, bool):
             raise TypeError(f'arch.{key} must be a boolean')
@@ -36,6 +39,15 @@ def build_flownet(recipe):
         )
     if 'candidate' in arch:
         return LightCascade(_light_cfg(arch), teacher_width=arch['teacher_width'], cons_weight=cons)
+    if switches.pop('feature_pyramid'):
+        if not switches['luma_input'] or arch.get('cascade', 'level_res') != 'level_res':
+            raise ValueError('feature_pyramid requires luma_input and the level_res cascade')
+        return FeaturePyramidNet(
+            widths=arch['widths'],
+            teacher_width=arch['teacher_width'],
+            cons_weight=cons,
+            residual_mask=switches['residual_mask'],
+        )
     return FlowNetCascade(
         widths=arch['widths'],
         teacher_width=arch['teacher_width'],
@@ -50,6 +62,8 @@ def build_encoder(recipe):
     arch = recipe['arch']
     if arch.get('candidate') in LOWRES:
         return LowResEncoder(LOWRES[arch['candidate']])
+    if arch.get('feature_pyramid', False):
+        return PyramidEncoder()
     return (
         LightEncoder(_light_cfg(arch))
         if 'candidate' in arch

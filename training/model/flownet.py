@@ -290,9 +290,24 @@ class FlowNetCascade(nn.Module):
         self.block2 = IFBlock(pair + 2 + 4 + 8 + 8, c=widths[2])
         self.block3 = IFBlock(pair + 2 + 4 + 8 + 8, c=widths[3])
         self.block4 = IFBlock(pair + 2 + 4 + 8 + 8, c=widths[4])
-        self.encode = Encoder(luma_input)
+        self.encode = self.make_encoder()
         self.teacher = IFBlock(teacher_in_planes(4), c=teacher_width)
         self.caltime = make_caltime(4)
+
+    def make_encoder(self):
+        return Encoder(self.luma_input)
+
+    def full_features(self, encoded):
+        """Full-resolution feature map [B, 4, H, W] of an `encode` output (time predictor, teacher, warped features)."""
+        return encoded
+
+    def level_source(self, img, encoded):
+        """What a frame contributes to `level_res`, prepared once per frame: block image and features."""
+        return torch.cat((self.block_image(img), encoded), 1)
+
+    def level_input(self, source, scale, size):
+        """A frame's block image and features [B, c + 4, h, w] for a block at 1/scale: resized full-resolution maps."""
+        return self.resize(source, size)
 
     def block_image(self, img):
         """What the student blocks see of a BGR frame."""
@@ -305,16 +320,15 @@ class FlowNetCascade(nn.Module):
         return F.interpolate(x, size=size, mode='bilinear', align_corners=False)
 
     def level_res(self, blocks, scale, img0, img1, f0, f1, timestep):
-        """Keep the refinement state on the current grid, with flow in full-frame pixels."""
+        """Keep the refinement state on the current grid, with flow in full-frame pixels. `f0`, `f1` are `encode` outputs."""
         h, w = img0.shape[-2:]
         c = self.image_channels
-        source0 = torch.cat((self.block_image(img0), f0), 1)
-        source1 = torch.cat((self.block_image(img1), f1), 1)
+        source0, source1 = self.level_source(img0, f0), self.level_source(img1, f1)
         flows, masks, feats = [], [], []
         state = None
         for block, s in zip(blocks, scale):
             size = (h // s, w // s)
-            a, b = self.resize(source0, size), self.resize(source1, size)
+            a, b = self.level_input(source0, s, size), self.level_input(source1, s, size)
             t = self.resize(timestep, size)
             if state is None:
                 raw = block.decode(torch.cat((a[:, :c], b[:, :c], a[:, c:], b[:, c:], t), 1))
@@ -347,8 +361,9 @@ class FlowNetCascade(nn.Module):
         predictor's output instead of `timestep` to the student blocks."""
         img0 = x[:, :3]
         img1 = x[:, 3:6]
-        f0 = self.encode(img0)
-        f1 = self.encode(img1)
+        encoded0 = self.encode(img0)
+        encoded1 = self.encode(img1)
+        f0, f1 = self.full_features(encoded0), self.full_features(encoded1)
 
         timestep = timestep_maps(x, timestep)
         timestep_label = timestep.clone()
@@ -371,7 +386,9 @@ class FlowNetCascade(nn.Module):
                 raise ValueError('max_blocks must select 1..5 student blocks in inference')
             stu = stu[:max_blocks]
         if self.cascade == 'level_res':
-            flows, masks, feats = self.level_res(stu, scale, img0, img1, f0, f1, timestep)
+            flows, masks, feats = self.level_res(
+                stu, scale, img0, img1, encoded0, encoded1, timestep
+            )
             size = img0.shape[-2:]
             # Full-size renders are loss outputs, never inputs to a subsequent student block.
             flow_list = [self.resize(f, size) for f in flows]
