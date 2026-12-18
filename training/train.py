@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -17,7 +18,14 @@ from torch.utils.data import DataLoader, Subset
 from torch.utils.tensorboard import SummaryWriter
 
 from dataset import FrameDataset, MixSampler, parse_mix
-from model.recipe import cons_scale, learning_rate, load_recipe, plan_length
+from model.recipe import (
+    COSINE,
+    LR_SHAPES,
+    cons_scale,
+    load_recipe,
+    plan_length,
+    scheduled_learning_rate,
+)
 from model.review import TrainingReview
 from model.train_loader import TrainingLoader
 from model.trainer import WEIGHTS_NAME, Trainer
@@ -28,20 +36,71 @@ KEEP_CHECKPOINTS = 2
 DEFAULT_EPOCHS = 100
 
 
+# Config keys that may differ between a run and the checkpoint it branches from (--init_from).
+SCHEDULE_KEYS = frozenset({'epoch_total', 'steps', 'extend_from_epoch', 'lr_shape'})
+
+
+def config_differences(source, current):
+    """{key: (source value, current value)} for the keys outside SCHEDULE_KEYS that differ."""
+    keys = (source.keys() | current.keys()) - SCHEDULE_KEYS
+    return {
+        k: (source.get(k), current.get(k)) for k in sorted(keys) if source.get(k) != current.get(k)
+    }
+
+
 class TrainState:
-    """Loop counters saved with Accelerate's save_state; the schedule is a function of `step`."""
+    """Loop counters saved with Accelerate's save_state; the schedule is a function of `step`.
+
+    `branch` is set when the run started from another run's checkpoint: that checkpoint's path,
+    epoch, step, state config and LR at that step (the start of a cooldown_1sqrt schedule).
+    """
 
     def __init__(self, **config):
         self.config = config
         self.epoch = 0
         self.step = 0
         self.skipped_in_a_row = self.skipped_total = 0
+        self.branch = None
+        self._init_from = None
 
     def state_dict(self):
-        return dict(vars(self))
+        return {k: v for k, v in vars(self).items() if not k.startswith('_')}
+
+    def branch_from(self, path):
+        """Start fresh from the checkpoint at `path`: refuse a run that differs from it (outside the
+        schedule), record the branch point, and make the next load_state_dict accept it."""
+        found = [
+            state
+            for name in sorted(os.listdir(path))
+            if re.fullmatch(r'custom_checkpoint_\d+\.pkl', name)
+            for state in [
+                torch.load(os.path.join(path, name), map_location='cpu', weights_only=True)
+            ]
+            if isinstance(state, dict) and 'config' in state and 'step_per_epoch' in state['config']
+        ]
+        if len(found) != 1:
+            raise SystemExit(f'--init_from {path}: expected one TrainState, found {len(found)}')
+        source = found[0]
+        differences = config_differences(source['config'], self.config)
+        if differences:
+            raise SystemExit(
+                f'--init_from {path} differs from this run (key: (source, current)): {differences}'
+            )
+        self.branch = {
+            'path': os.path.abspath(path),
+            'epoch': source['epoch'],
+            'step': source['step'],
+            'config': source['config'],
+            'lr': scheduled_learning_rate(source['config'], source['step'], source.get('branch')),
+        }
+        self._init_from = path
 
     def load_state_dict(self, state):
         previous = state['config']
+        if self._init_from is not None:
+            previous = self.config
+        else:
+            self.branch = state.get('branch')
         restart = self.config.get('extend_from_epoch')
         if restart and previous != self.config:
             # Only admit the terminal checkpoint of the explicitly named prior horizon.
@@ -120,7 +179,7 @@ def latest_checkpoint():
     return path
 
 
-def write_run_config(recipe, accelerator):
+def write_run_config(recipe, accelerator, branch=None):
     """Persist a fresh run or a successfully validated resume."""
     commit = subprocess.run(
         ['git', 'rev-parse', '--short', 'HEAD'],
@@ -137,6 +196,7 @@ def write_run_config(recipe, accelerator):
                 'recipe': recipe,
                 'commit': commit,
                 'world_size': accelerator.num_processes,
+                'branch': branch,
             },
             f,
             indent=1,
@@ -340,9 +400,9 @@ def train(trainer, accelerator, recipe):
         args.steps is not None or not 0 < args.extend_from_epoch < epochs
     ):
         raise ValueError('--extend_from_epoch requires an epoch-based run with a later final epoch')
-    schedule_offset = args.extend_from_epoch * step_per_epoch
     state = TrainState(
         **({'extend_from_epoch': args.extend_from_epoch} if args.extend_from_epoch else {}),
+        **({'lr_shape': args.lr_shape} if args.lr_shape != COSINE else {}),
         recipe=recipe,
         epoch_total=epochs,
         **({'steps': args.steps} if args.steps is not None else {}),
@@ -359,10 +419,16 @@ def train(trainer, accelerator, recipe):
     )
     accelerator.register_for_checkpointing(state)
     resume = latest_checkpoint()
+    branching = resume is None and args.init_from is not None
+    if branching:
+        state.branch_from(args.init_from)
+        # Fail before loading if the schedule cannot start at the branch point.
+        scheduled_learning_rate(state.config, state.branch['step'], state.branch)
+        resume = args.init_from
     loader_state = None
     if resume is not None:
         # Restores student, AdamW moments, EMA weights, Python/NumPy/torch/CUDA RNG of every rank
-        # and `state`.
+        # and `state`. A branch (--init_from) reads the source checkpoint and never writes to it.
         accelerator.load_state(resume)
         if state.epoch < epochs and state.step != state.epoch * step_per_epoch:
             progress = torch.load(
@@ -374,8 +440,9 @@ def train(trainer, accelerator, recipe):
             if progress['window'] is not None:
                 trainer.window_stats = progress['window'].to(accelerator.device)
         if main:
-            write_run_config(recipe, accelerator)
-            print(f'resumed from {resume} epoch={state.epoch} step={state.step}', flush=True)
+            write_run_config(recipe, accelerator, state.branch)
+            verb = 'branched from' if branching else 'resumed from'
+            print(f'{verb} {resume} epoch={state.epoch} step={state.step}', flush=True)
     else:
         if args.extend_from_epoch:
             raise ValueError(
@@ -449,13 +516,7 @@ def train(trainer, accelerator, recipe):
             imgs = torch.cat((imgs, imgs.flip(-1)), 0)
             gt = torch.cat((gt, gt.flip(-1)), 0)
             timestep = torch.cat((timestep, timestep.flip(-1)), 0)
-            lr = learning_rate(
-                recipe,
-                step - schedule_offset,
-                total_steps - schedule_offset,
-                args.lr_peak,
-                args.warmup_steps,
-            )
+            lr = scheduled_learning_rate(state.config, step, state.branch)
             _, info = trainer.update(imgs, gt, timestep, lr, cons_scale(recipe, step))
             step += 1
             window_steps += 1
@@ -680,6 +741,22 @@ def parse_args():
         help='resume a completed epoch horizon and restart the LR schedule at that boundary',
     )
     parser.add_argument(
+        '--init_from',
+        default=None,
+        help='checkpoint directory of another run (e.g. <run>/checkpoints/step_00113360): start this '
+        'fresh --log_dir from its full state (student, AdamW, EMAs, RNG, counters) and continue '
+        "with this run's --epoch and --lr_shape by absolute step; refused unless recipe, datasets, "
+        'seed, world size, batch size and steps per epoch match; ignored once --log_dir has a '
+        'checkpoint',
+    )
+    parser.add_argument(
+        '--lr_shape',
+        default=COSINE,
+        choices=LR_SHAPES,
+        help='cosine: warmup then cosine over --epoch (by absolute step); cooldown_1sqrt: from the '
+        "--init_from step, the source run's LR there x (1 - sqrt(progress)), reaching 0 at --epoch",
+    )
+    parser.add_argument(
         '--stop_file',
         default=None,
         help='finish this epoch and save when this file exists; touch <log_dir>/PAUSE to pause after one step',
@@ -715,6 +792,10 @@ def parse_args():
                 args.epoch = json.load(f)['args']['epoch']
     if any(i < 0 for i in args.eval_blocks) or len(set(args.eval_blocks)) != len(args.eval_blocks):
         parser.error('--eval_blocks must contain unique non-negative block numbers')
+    if args.init_from is not None and args.extend_from_epoch:
+        parser.error('--init_from and --extend_from_epoch are different restarts; pick one')
+    if args.lr_shape != COSINE and args.init_from is None:
+        parser.error(f'--lr_shape {args.lr_shape} needs --init_from (the cooldown start)')
     if args.eval_interval <= 0 or (
         args.eval_rng_interval is not None and args.eval_rng_interval <= 0
     ):
@@ -751,7 +832,7 @@ if __name__ == '__main__':
             f'{os.environ.get("WORLD_SIZE")}: {accelerator.state.distributed_type}'
         )
     os.makedirs(args.log_dir, exist_ok=True)
-    if accelerator.is_main_process and latest_checkpoint() is None:
+    if accelerator.is_main_process and latest_checkpoint() is None and args.init_from is None:
         write_run_config(recipe, accelerator)
     random.seed(args.seed)
     np.random.seed(args.seed)
