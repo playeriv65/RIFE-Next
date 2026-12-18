@@ -25,7 +25,7 @@ from model.trainer import WEIGHTS_NAME, Trainer
 CKPT_DIR = 'checkpoints'
 LATEST = 'latest'
 KEEP_CHECKPOINTS = 2
-DEFAULT_EPOCHS = 1000
+DEFAULT_EPOCHS = 100
 
 
 class TrainState:
