@@ -88,6 +88,3 @@ def warp_catmull_rom(image, flow):
     clipped to [0, 1], as in the fused inference kernel. `grid_sample` only offers the a = -0.75 cubic. Differentiable
     in the flow only."""
     return _CatmullRom.apply(image, flow)
-
-
-OUTPUT_WARPS = {'bilinear': warp, 'catmull_rom': warp_catmull_rom}

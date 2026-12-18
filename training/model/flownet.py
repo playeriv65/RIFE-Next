@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from model.warplayer import OUTPUT_WARPS, warp
+from model.warplayer import warp, warp_catmull_rom
 
 
 def conv(in_planes, out_planes, kernel_size=3, stride=1, padding=1, dilation=1):
@@ -271,12 +271,11 @@ class FlowNetCascade(nn.Module):
         cascade='full',
         residual_mask=False,
         luma_input=False,
-        output_sampling='bilinear',
     ):
         """`luma_input`: the encoder and the student blocks see only the Y plane of the frames; the
         blended output, the gt-guided teacher and the time predictor stay in color.
-        `output_sampling`: how the blended frames of every block and both teachers sample the input
-        frames ('bilinear' or 'catmull_rom'). The warps a block reads are always bilinear."""
+        The blended frames of every block and both teachers sample the input frames with Catmull-Rom;
+        the warps a block reads are bilinear."""
         super().__init__()
         if cascade not in ('full', 'level_res'):
             raise ValueError(f'unknown cascade {cascade!r}')
@@ -284,7 +283,6 @@ class FlowNetCascade(nn.Module):
         self.cascade = cascade
         self.residual_mask = residual_mask
         self.luma_input = luma_input
-        self.output_warp = OUTPUT_WARPS[output_sampling]
         self.image_channels = 1 if luma_input else 3
         pair = 2 * self.image_channels
         self.block0 = IFBlock(pair + 1 + 8, c=widths[0])
@@ -381,7 +379,7 @@ class FlowNetCascade(nn.Module):
             feat_list = [self.resize(f[:, :1], size) for f in feats]
             feat = self.resize(feats[-1], size)
             warped = [
-                (self.output_warp(img0, f[:, :2]), self.output_warp(img1, f[:, 2:]))
+                (warp_catmull_rom(img0, f[:, :2]), warp_catmull_rom(img1, f[:, 2:]))
                 for f in flow_list
             ]
             flow = flow_list[-1]
@@ -422,14 +420,12 @@ class FlowNetCascade(nn.Module):
             warped_f0 = warp(f0, flow[:, :2])
             warped_f1 = warp(f1, flow[:, 2:4])
             warped.append(
-                (warped_img0, warped_img1)
-                if self.output_warp is warp
-                else (self.output_warp(img0, flow[:, :2]), self.output_warp(img1, flow[:, 2:4]))
+                (warp_catmull_rom(img0, flow[:, :2]), warp_catmull_rom(img1, flow[:, 2:4]))
             )
         return finish_cascade(
             self.teacher,
             self.cons_weight,
-            self.output_warp,
+            warp_catmull_rom,
             img0,
             img1,
             gt,

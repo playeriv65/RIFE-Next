@@ -48,30 +48,27 @@ def test_catmull_rom_gradcheck():
 
 
 @pytest.mark.parametrize('cascade', ['full', 'level_res'])
-def test_only_the_blended_frames_change(cascade):
-    recipe = load_recipe(CONFIGS / 'recipe_v4.25.lite.luma_input.catmull_rom.toml')
-    control = load_recipe(CONFIGS / 'recipe_v4.25.lite.luma_input.toml')
-    assert recipe == {**control, 'arch': {**control['arch'], 'output_sampling': 'catmull_rom'}}
-    nets = []
-    for r in (recipe, control):
-        r['arch'].update(widths=[8] * 5, teacher_width=8, cascade=cascade)
-        nets.append(build_flownet(r))
-    net, bilinear = nets
-    bilinear.load_state_dict(net.state_dict())
+def test_blended_frames_use_catmull_rom(cascade):
+    recipe = load_recipe(CONFIGS / 'recipe_v4.25.lite.luma_input.toml')
+    recipe['arch'].update(widths=[8] * 5, teacher_width=8, cascade=cascade)
+    net = build_flownet(recipe)
     x = torch.rand(1, 9, 32, 64)
     img0, img1 = x[:, :3], x[:, 3:6]
-    out, ref = net(x[:, :6], scale=SCALE), bilinear(x[:, :6], scale=SCALE)
-    for a, b in zip(out.flow_list, ref.flow_list, strict=True):
-        assert torch.equal(a, b)
-    assert torch.equal(out.mask, ref.mask)
+    out = net(x[:, :6], scale=SCALE)
     flow = out.flow_list[-1]
     want = warp_catmull_rom(img0, flow[:, :2]) * out.mask
     want = want + warp_catmull_rom(img1, flow[:, 2:]) * (1 - out.mask)
     torch.testing.assert_close(out.merged[-1], want)
-    assert all((a - b).abs().max() > 1e-3 for a, b in zip(out.merged, ref.merged, strict=True))
 
     trained = net(x, torch.full((1, 1, 1, 1), 0.5), scale=SCALE)
     sum(m.mean() for m in trained.merged + trained.teacher_merged).add(
         trained.loss_cons + trained.loss_time
     ).backward()
     assert all(p.grad is not None and p.grad.isfinite().all() for p in net.parameters())
+
+
+def test_removed_switch_is_rejected():
+    recipe = load_recipe(CONFIGS / 'recipe_v4.25.lite.toml')
+    recipe['arch']['output_sampling'] = 'bilinear'
+    with pytest.raises(ValueError, match='output_sampling'):
+        build_flownet(recipe)
