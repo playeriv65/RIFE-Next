@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
 
 import cv2
@@ -14,19 +15,18 @@ except ImportError:  # pragma: no cover
 
 cv2.setNumThreads(1)
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+from model.envfile import read_env_file  # noqa: E402
+
 CONFIG_PATH = Path(__file__).with_name("config.toml")
 
 
 def load_env() -> None:
-    """Fill os.environ from <repo>/.env without overriding variables that are already set."""
+    """Fill os.environ from <repo>/.env (shell `source` semantics) without overriding set variables."""
     path = REPO / ".env"
-    if not path.exists():
-        return
-    for line in path.read_text().splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            k, v = line.split("=", 1)
-            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+    if path.exists():
+        for k, v in read_env_file(path).items():
+            os.environ.setdefault(k, v)
 
 
 def need_env(name: str) -> Path:

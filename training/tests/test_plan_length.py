@@ -36,12 +36,12 @@ def test_schedule_is_a_function_of_total_steps_only():
 
 
 def test_epoch_default_and_legacy_resume_budget(tmp_path, monkeypatch):
-    from train import parse_args
+    from train import DEFAULT_EPOCHS, parse_args
 
     command = ['train.py', '--train_root', str(tmp_path), '--log_dir', str(tmp_path)]
     monkeypatch.setattr(sys, 'argv', [*command, '--config', 'configs/train_vimeo_atd_adobe.toml'])
     args = parse_args()
-    assert (args.epoch, args.review_interval, args.steps) == (1000, 5, None)
+    assert (args.epoch, args.review_interval, args.steps) == (DEFAULT_EPOCHS, 5, None)
     monkeypatch.setattr(sys, 'argv', [*command, '--config', 'configs/scratch_vimeo_atd_adobe.toml'])
     assert parse_args().epoch == 150
     (tmp_path / 'checkpoints').mkdir()

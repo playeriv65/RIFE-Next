@@ -1,15 +1,15 @@
 import os
+import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from model.envfile import read_env_file
 
 
 def pytest_configure(config):
-    """Read ROOT/.env (KEY=VALUE lines) without overriding the environment."""
+    """Load ROOT/.env like `source .env` does, without overriding the environment."""
     path = os.path.join(ROOT, '.env')
     if os.path.exists(path):
-        with open(path) as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith('#') and '=' in line:
-                    key, _, value = line.partition('=')
-                    os.environ.setdefault(key, value)
+        for key, value in read_env_file(path).items():
+            os.environ.setdefault(key, value)
