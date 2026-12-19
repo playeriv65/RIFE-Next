@@ -77,13 +77,13 @@ class ResConv(nn.Module):
 class IFBlock(nn.Module):
     """One refinement block: flow (4), mask (1) and confidence/feature (8) maps."""
 
-    def __init__(self, in_planes, c=64):
+    def __init__(self, in_planes, c=64, depth=8):
         super().__init__()
         self.conv0 = nn.Sequential(
             conv(in_planes, c // 2, 3, 2, 1),
             conv(c // 2, c, 3, 2, 1),
         )
-        self.convblock = nn.Sequential(*[ResConv(c) for _ in range(8)])
+        self.convblock = nn.Sequential(*[ResConv(c) for _ in range(depth)])
         self.lastconv = nn.Sequential(nn.ConvTranspose2d(c, 4 * 13, 4, 2, 1), nn.PixelShuffle(2))
 
     def decode(self, x):
@@ -271,8 +271,10 @@ class FlowNetCascade(nn.Module):
         cascade='full',
         residual_mask=False,
         luma_input=False,
+        depths=(8, 8, 8, 8, 8),
     ):
-        """`luma_input`: the encoder and the student blocks see only the Y plane of the frames; the
+        """`depths`: number of ResConv layers in each of the five student blocks (the teacher keeps 8).
+        `luma_input`: the encoder and the student blocks see only the Y plane of the frames; the
         blended output, the gt-guided teacher and the time predictor stay in color.
         The blended frames of every block and both teachers sample the input frames with Catmull-Rom;
         the warps a block reads are bilinear."""
@@ -285,11 +287,11 @@ class FlowNetCascade(nn.Module):
         self.luma_input = luma_input
         self.image_channels = 1 if luma_input else 3
         pair = 2 * self.image_channels
-        self.block0 = IFBlock(pair + 1 + 8, c=widths[0])
-        self.block1 = IFBlock(pair + 2 + 4 + 8 + 8, c=widths[1])
-        self.block2 = IFBlock(pair + 2 + 4 + 8 + 8, c=widths[2])
-        self.block3 = IFBlock(pair + 2 + 4 + 8 + 8, c=widths[3])
-        self.block4 = IFBlock(pair + 2 + 4 + 8 + 8, c=widths[4])
+        self.block0 = IFBlock(pair + 1 + 8, c=widths[0], depth=depths[0])
+        self.block1 = IFBlock(pair + 2 + 4 + 8 + 8, c=widths[1], depth=depths[1])
+        self.block2 = IFBlock(pair + 2 + 4 + 8 + 8, c=widths[2], depth=depths[2])
+        self.block3 = IFBlock(pair + 2 + 4 + 8 + 8, c=widths[3], depth=depths[3])
+        self.block4 = IFBlock(pair + 2 + 4 + 8 + 8, c=widths[4], depth=depths[4])
         self.encode = self.make_encoder()
         self.teacher = IFBlock(teacher_in_planes(4), c=teacher_width)
         self.caltime = make_caltime(4)
