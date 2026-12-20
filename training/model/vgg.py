@@ -3,6 +3,19 @@ from torch import nn
 from torchvision import models
 
 
+class _ScaleGrad(torch.autograd.Function):
+    """Identity in forward; backward multiplies the gradient by `scale`."""
+
+    @staticmethod
+    def forward(ctx, x, scale):
+        ctx.scale = scale
+        return x.view_as(x)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad * ctx.scale, None
+
+
 def bands_of(h, w):
     """Row bands of >= 1024 pixels (h % bands == 0) that split the h * w reduction of a Gram matrix."""
     return (
@@ -17,14 +30,19 @@ def band_rows(f, bands):
 
 
 class VGGPerceptualLoss(nn.Module):
-    """VGG19 feature L1 and Gram-matrix MSE against gt at the given layer ends, in fp32.
+    """VGG19 feature L1 and Gram-matrix MSE against gt at the given layer ends.
 
     Inputs are fed as they come (BGR in [0, 1], no ImageNet normalisation), as in the author's
-    training code. The ImageNet weights come from torchvision (TORCH_HOME cache). The network is frozen, so
+    training code. The ImageNet weights come from torchvision (TORCH_HOME cache). The convolutions run in fp16 under
+    `torch.autocast` as in every earlier run; the Gram and the loss terms are fp32. The network is frozen, so
     only input gradients are computed, and it stops at the last layer in `indices`. The gt features and Gram
     matrices are computed once (`reference`) and shared by every prediction of a step (`compare_many`, one batched
     feature pass).
     """
+
+    # Feature gradients are ~1e-8 (means over millions of elements), below the fp16 subnormal range,
+    # so the backward through the fp16 convs runs scaled by GRAD_SCALE and is unscaled at the input.
+    GRAD_SCALE = 4096.0
 
     def __init__(
         self, indices=(2, 7, 12, 21, 30), weights=(1.0 / 32, 1.0 / 16, 1.0 / 8, 1.0 / 4, 1.0)
@@ -39,12 +57,16 @@ class VGGPerceptualLoss(nn.Module):
             param.requires_grad = False
 
     def features(self, x):
-        """Feature maps at `indices`."""
+        """Feature maps at `indices` (conv stack in fp16 autocast on cuda, returned as fp32)."""
         feats = []
-        for i in range(self.indices[-1]):
-            x = self.vgg_pretrained_features[i](x)
-            if (i + 1) in self.indices:
-                feats.append(x)
+        if x.requires_grad:
+            x = _ScaleGrad.apply(x, 1.0 / self.GRAD_SCALE)
+        with torch.autocast('cuda', dtype=torch.float16, enabled=x.is_cuda):
+            for i in range(self.indices[-1]):
+                x = self.vgg_pretrained_features[i](x)
+                if (i + 1) in self.indices:
+                    f = x.float()
+                    feats.append(_ScaleGrad.apply(f, self.GRAD_SCALE) if f.requires_grad else f)
         return feats
 
     @torch.no_grad()

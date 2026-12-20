@@ -2,20 +2,7 @@
 
 import torch
 
-from model.vgg import VGGPerceptualLoss, band_rows, bands_of
-
-
-class _ScaleGrad(torch.autograd.Function):
-    """Identity in forward; backward multiplies the gradient by `scale`."""
-
-    @staticmethod
-    def forward(ctx, x, scale):
-        ctx.scale = scale
-        return x.view_as(x)
-
-    @staticmethod
-    def backward(ctx, grad):
-        return grad * ctx.scale, None
+from model.vgg import VGGPerceptualLoss, _ScaleGrad, band_rows, bands_of
 
 
 class _GramFp16(torch.autograd.Function):
@@ -48,13 +35,9 @@ class _GramFp16(torch.autograd.Function):
 
 
 class FastVGGPerceptualLoss(VGGPerceptualLoss):
-    """`VGGPerceptualLoss` with the frozen VGG in fp16 and channels_last once (tensor-core convolutions, no per-call
+    """`VGGPerceptualLoss` with the frozen VGG stored in fp16 and channels_last once (tensor-core convolutions, no per-call
     weight casts or NCHW <-> NHWC copies) and the Gram matrix on tensor cores (`_GramFp16`). Needs fp16 tensor cores
     (Turing or newer); differences from the fp32 loss are at the fp16 noise floor (docs/train_speed.md)."""
-
-    # Feature gradients are ~1e-8 (means over millions of elements), below the fp16 subnormal range,
-    # so the backward through the fp16 convs runs scaled by GRAD_SCALE and is unscaled at the input.
-    GRAD_SCALE = 4096.0
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
