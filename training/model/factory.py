@@ -33,8 +33,9 @@ def build_flownet(recipe):
         raise ValueError(
             'arch.output_sampling was removed: FlowNetCascade always samples its output with Catmull-Rom'
         )
-    if 'depths' in arch and ('candidate' in arch or switches['feature_pyramid']):
-        raise ValueError('arch.depths requires FlowNetCascade')
+    for key in ('depths', 'dilations'):
+        if key in arch and ('candidate' in arch or switches['feature_pyramid']):
+            raise ValueError(f'arch.{key} requires FlowNetCascade')
     if arch.get('candidate') in LOWRES:
         return LowResCascade(
             LOWRES[arch['candidate']], teacher_width=arch['teacher_width'], cons_weight=cons
@@ -56,6 +57,7 @@ def build_flownet(recipe):
         cons_weight=cons,
         cascade=arch.get('cascade', 'full'),
         depths=arch.get('depths', (8,) * 5),
+        dilations=arch.get('dilations'),
         **switches,
     )
 
