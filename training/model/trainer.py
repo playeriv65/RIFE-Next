@@ -14,6 +14,11 @@ from model.vgg import VGGPerceptualLoss
 WEIGHTS_NAME = 'flownet.pkl'
 
 
+def soft_update(target, source, tau):
+    for target_param, param in zip(target.parameters(), source.parameters()):
+        target_param.data.copy_(target_param.data * (1.0 - tau) + param.data * tau)
+
+
 def soft_update_foreach(targets, sources, tau):
     """`soft_update` on parameter lists: the same two multiplies and one add, in three kernels per dtype group."""
     with torch.no_grad():
@@ -35,11 +40,17 @@ def read_weights(path):
 
 
 class FusedAdamW(AdamW):
-    """AdamW with the fused kernel. Checkpoints saved by the plain AdamW carry `fused: None`; `load_state_dict` sets it
-    before loading, so the `step` tensors are placed as the fused kernel needs."""
+    """AdamW with the fused kernel, checkpoint-compatible with the plain AdamW in both directions: `state_dict` writes
+    `fused: None` as AdamW does, and `load_state_dict` sets it True before loading, so the `step` tensors are placed
+    as the fused kernel needs."""
 
     def __init__(self, params, **kwargs):
         super().__init__(params, fused=True, **kwargs)
+
+    def state_dict(self):
+        state = super().state_dict()
+        state['param_groups'] = [{**group, 'fused': None} for group in state['param_groups']]
+        return state
 
     def load_state_dict(self, state_dict):
         groups = [{**group, 'fused': True} for group in state_dict['param_groups']]
@@ -56,7 +67,7 @@ class Trainer:
         opt = recipe['optim']
         loss = recipe['loss']
         student = build_flownet(recipe)
-        optimizer = FusedAdamW(student.parameters(), lr=1e-6, weight_decay=opt['weight_decay'])
+        optimizer = self.build_optimizer(student.parameters(), opt['weight_decay'])
         self.wrapped_student, self.optimizer = accelerator.prepare(student, optimizer)
         self.ema_flownet = build_flownet(recipe).to(self.device)
         self.ema_encoder = build_encoder(recipe).to(self.device)
@@ -65,17 +76,26 @@ class Trainer:
         self.ssim = SSIM(loss['ssim_window'], loss['ssim_stride']).to(self.device)
         self.milo = MILOLoss(loss['milo'], self.device) if 'milo' in loss else None
         if self.milo is None:
-            self.vgg = VGGPerceptualLoss(loss['vgg_indices'], loss['vgg_weights']).to(self.device)
+            self.vgg = self.build_vgg(loss['vgg_indices'], loss['vgg_weights']).to(self.device)
         self.sync_ema()
         self.window_stats = None
         accelerator.register_for_checkpointing(self.ema_flownet, self.ema_encoder)
-        # The loss arithmetic is dozens of small element-wise kernels; compiled it fuses into a few. Evaluation and
-        # the MILO loss (CUDA-graph scorer) keep the eager `losses`.
-        self.losses_train = self.losses if self.milo is not None else torch.compile(self.losses)
+        # The loss arithmetic is dozens of small element-wise kernels; compiled it fuses into a few (same values up to
+        # fp32 rounding). Evaluation, CPU and the MILO loss (CUDA-graph scorer) keep the eager `losses`.
+        compiled = self.device.type == 'cuda' and self.milo is None
+        self.losses_train = torch.compile(self.losses) if compiled else self.losses
         self.ema_params = (
             [*self.ema_encoder.parameters(), *self.ema_flownet.parameters()],
             [*self.student.encode.parameters(), *self.student.parameters()],
         )
+
+    @staticmethod
+    def build_optimizer(parameters, weight_decay):
+        return FusedAdamW(parameters, lr=1e-6, weight_decay=weight_decay)
+
+    @staticmethod
+    def build_vgg(indices, weights):
+        return VGGPerceptualLoss(indices, weights)
 
     @property
     def student(self):
@@ -173,6 +193,13 @@ class Trainer:
             **{f'loss_aux_block{i}': value for i, value in aux_terms.items()},
         }
 
+    def train_losses(self, out, gt, cons_scale):
+        # A tensor, so the compiled losses do not recompile while the consistency weight ramps.
+        return self.losses_train(out, gt, torch.as_tensor(cons_scale, device=self.device))
+
+    def update_ema(self, tau):
+        soft_update_foreach(*self.ema_params, tau)
+
     def draw_scale(self):
         """One uniform draw from the global NumPy RNG (its state is checkpointed per rank)."""
         cfg = self.recipe['student_scale']
@@ -202,8 +229,7 @@ class Trainer:
         out = self.wrapped_student(
             torch.cat((imgs, gt), 1), timestep, scale=scale, use_pred_time=use_pred_time, **extra
         )
-        # A tensor, so the compiled losses do not recompile while the consistency weight ramps.
-        losses = self.losses_train(out, gt, torch.as_tensor(cons_scale, device=self.device))
+        losses = self.train_losses(out, gt, cons_scale)
         self.optimizer.zero_grad()
         self.accelerator.backward(losses['total'])
         grad_norm = self.accelerator.clip_grad_norm_(
@@ -217,7 +243,7 @@ class Trainer:
         else:
             self.optimizer.step()
             tau = self.recipe['optim']['ema_tau']
-            soft_update_foreach(*self.ema_params, tau)
+            self.update_ema(tau)
         flow_abs_max = torch.stack([f.detach().abs().max() for f in out.flow_list]).max()
         self.add_window_stats(grad_norm.detach(), flow_abs_max, skipped)
         info = {k: v.detach() for k, v in losses.items()}

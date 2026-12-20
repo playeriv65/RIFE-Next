@@ -29,6 +29,7 @@ from model.recipe import (
 from model.review import TrainingReview
 from model.train_loader import TrainingLoader
 from model.trainer import WEIGHTS_NAME, Trainer
+from model.trainer_fast import FastTrainer
 
 CKPT_DIR = 'checkpoints'
 LATEST = 'latest'
@@ -46,6 +47,9 @@ def config_differences(source, current):
     return {
         k: (source.get(k), current.get(k)) for k in sorted(keys) if source.get(k) != current.get(k)
     }
+
+
+TRAINERS = {'fast': FastTrainer, 'standard': Trainer}
 
 
 class TrainState:
@@ -761,6 +765,13 @@ def parse_args():
         default=None,
         help='finish this epoch and save when this file exists; touch <log_dir>/PAUSE to pause after one step',
     )
+    parser.add_argument(
+        '--trainer',
+        choices=sorted(TRAINERS),
+        default='fast',
+        help='fast: fp16 tensor-core VGG and Gram (needs Turing or newer); standard: fp32 VGG, public PyTorch '
+        'APIs only, runs anywhere. Same objective, same checkpoints (docs/train_speed.md).',
+    )
     parser.add_argument('--seed', default=1234, type=int)
     parser.add_argument(
         '--stop_at',
@@ -839,6 +850,6 @@ if __name__ == '__main__':
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
     torch.backends.cudnn.benchmark = True
-    trainer = Trainer(recipe, accelerator)
+    trainer = TRAINERS[args.trainer](recipe, accelerator)
     train(trainer, accelerator, recipe)
     accelerator.end_training()
