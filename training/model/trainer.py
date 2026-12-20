@@ -14,9 +14,11 @@ from model.vgg import VGGPerceptualLoss
 WEIGHTS_NAME = 'flownet.pkl'
 
 
-def soft_update(target, source, tau):
-    for target_param, param in zip(target.parameters(), source.parameters()):
-        target_param.data.copy_(target_param.data * (1.0 - tau) + param.data * tau)
+def soft_update_foreach(targets, sources, tau):
+    """`soft_update` on parameter lists: the same two multiplies and one add, in three kernels per dtype group."""
+    with torch.no_grad():
+        torch._foreach_mul_(targets, 1.0 - tau)
+        torch._foreach_add_(targets, sources, alpha=tau)
 
 
 def hard_update(target, source):
@@ -32,6 +34,18 @@ def read_weights(path):
     return {k[len('module.') :]: v for k, v in state.items()}
 
 
+class FusedAdamW(AdamW):
+    """AdamW with the fused kernel. Checkpoints saved by the plain AdamW carry `fused: None`; `load_state_dict` sets it
+    before loading, so the `step` tensors are placed as the fused kernel needs."""
+
+    def __init__(self, params, **kwargs):
+        super().__init__(params, fused=True, **kwargs)
+
+    def load_state_dict(self, state_dict):
+        groups = [{**group, 'fused': True} for group in state_dict['param_groups']]
+        super().load_state_dict({**state_dict, 'param_groups': groups})
+
+
 class Trainer:
     """Student `wrapped_student` (trained, DDP), EMA copies `ema_flownet` / `ema_encoder`."""
 
@@ -42,7 +56,7 @@ class Trainer:
         opt = recipe['optim']
         loss = recipe['loss']
         student = build_flownet(recipe)
-        optimizer = AdamW(student.parameters(), lr=1e-6, weight_decay=opt['weight_decay'])
+        optimizer = FusedAdamW(student.parameters(), lr=1e-6, weight_decay=opt['weight_decay'])
         self.wrapped_student, self.optimizer = accelerator.prepare(student, optimizer)
         self.ema_flownet = build_flownet(recipe).to(self.device)
         self.ema_encoder = build_encoder(recipe).to(self.device)
@@ -55,6 +69,13 @@ class Trainer:
         self.sync_ema()
         self.window_stats = None
         accelerator.register_for_checkpointing(self.ema_flownet, self.ema_encoder)
+        # The loss arithmetic is dozens of small element-wise kernels; compiled it fuses into a few. Evaluation and
+        # the MILO loss (CUDA-graph scorer) keep the eager `losses`.
+        self.losses_train = self.losses if self.milo is not None else torch.compile(self.losses)
+        self.ema_params = (
+            [*self.ema_encoder.parameters(), *self.ema_flownet.parameters()],
+            [*self.student.encode.parameters(), *self.student.parameters()],
+        )
 
     @property
     def student(self):
@@ -76,13 +97,14 @@ class Trainer:
         torch.save(state, tmp)
         os.replace(tmp, os.path.join(directory, WEIGHTS_NAME))
 
-    def encoder_loss(self, prediction, target):
-        loss = 0
-        pred_features = self.ema_encoder(prediction, feat=True)
-        target_features = self.ema_encoder(target, feat=True)
-        for x, y in zip(pred_features, target_features):
-            loss += (x - y.detach()).abs().mean()
-        return loss
+    def encoder_losses(self, predictions, target):
+        """Feature L1 of every prediction through the EMA encoder: one batched pass, the target's features once."""
+        n = target.shape[0]
+        features = self.ema_encoder(torch.cat((*predictions, target), 0), feat=True)
+        return [
+            sum((f[j * n : (j + 1) * n] - f[-n:].detach()).abs().mean() for f in features)
+            for j in range(len(predictions))
+        ]
 
     def losses(self, out, gt, cons_scale=1.0):
         """All loss terms of one forward with gt (dict of scalar tensors; `total` is what is
@@ -101,12 +123,11 @@ class Trainer:
             + ((out.flow_list[-1] ** 2 + 1e-6).sum(1) ** 0.5).mean() * cfg['flow_magnitude_weight']
         )
         loss_encode = 0
+        encoded = self.encoder_losses([*out.merged, *out.teacher_merged], gt)
         for i in range(len(out.merged)):
             loss_encode *= cfg['encode_decay']
-            loss_encode += self.encoder_loss(out.merged[i], gt)
-        loss_encode += self.encoder_loss(out.teacher_merged[0], gt) + self.encoder_loss(
-            out.teacher_merged[1], gt
-        )
+            loss_encode += encoded[i]
+        loss_encode += encoded[-2] + encoded[-1]
         loss_encode *= cfg['encode_weight']
         auxiliary = cfg.get('aux_perceptual_blocks', ())
         blocks = [*auxiliary, len(out.merged) - 1]
@@ -121,9 +142,11 @@ class Trainer:
             perceptual = {}
             if auxiliary:
                 reference = self.vgg.reference(gt)
-                vgg, gram = self.vgg.compare(out.merged[-1], reference)
-                for i in auxiliary:
-                    perceptual[i] = sum(self.vgg.compare(out.merged[i], reference))
+                (vgg, gram), *aux = self.vgg.compare_many(
+                    [out.merged[-1], *(out.merged[i] for i in auxiliary)], reference
+                )
+                for i, terms in zip(auxiliary, aux):
+                    perceptual[i] = sum(terms)
             else:
                 vgg, gram = self.vgg(out.merged[-1], gt)
             final_terms = {'loss_vgg': vgg, 'loss_gram': gram}
@@ -179,7 +202,8 @@ class Trainer:
         out = self.wrapped_student(
             torch.cat((imgs, gt), 1), timestep, scale=scale, use_pred_time=use_pred_time, **extra
         )
-        losses = self.losses(out, gt, cons_scale)
+        # A tensor, so the compiled losses do not recompile while the consistency weight ramps.
+        losses = self.losses_train(out, gt, torch.as_tensor(cons_scale, device=self.device))
         self.optimizer.zero_grad()
         self.accelerator.backward(losses['total'])
         grad_norm = self.accelerator.clip_grad_norm_(
@@ -193,8 +217,7 @@ class Trainer:
         else:
             self.optimizer.step()
             tau = self.recipe['optim']['ema_tau']
-            soft_update(self.ema_encoder, self.student.encode, tau)
-            soft_update(self.ema_flownet, self.student, tau)
+            soft_update_foreach(*self.ema_params, tau)
         flow_abs_max = torch.stack([f.detach().abs().max() for f in out.flow_list]).max()
         self.add_window_stats(grad_norm.detach(), flow_abs_max, skipped)
         info = {k: v.detach() for k, v in losses.items()}

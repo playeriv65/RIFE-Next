@@ -91,8 +91,8 @@ def test_added_stage_supervision_has_gradient_only_at_selected_outputs():
             return 1 - ((x - y) ** 2).mean()
 
         @staticmethod
-        def encoder_loss(x, y):
-            return (x - y).abs().mean()
+        def encoder_losses(xs, y):
+            return [(x - y).abs().mean() for x in xs]
 
     gt = torch.rand((1, 3, 8, 8))
     frames = [torch.rand_like(gt).requires_grad_() for _ in range(7)]
