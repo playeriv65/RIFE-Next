@@ -8,6 +8,7 @@ from torch.optim import AdamW
 
 from model.factory import build_encoder, build_flownet
 from model.milo import MILOLoss
+from model.perceptual import build_perceptual
 from model.ssim import SSIM
 from model.vgg import VGGPerceptualLoss
 
@@ -76,7 +77,11 @@ class Trainer:
         self.ssim = SSIM(loss['ssim_window'], loss['ssim_stride']).to(self.device)
         self.milo = MILOLoss(loss['milo'], self.device) if 'milo' in loss else None
         if self.milo is None:
-            self.vgg = self.build_vgg(loss['vgg_indices'], loss['vgg_weights']).to(self.device)
+            if 'perceptual' in loss:
+                vgg = build_perceptual(loss['perceptual'], loss['vgg_indices'], loss['vgg_weights'])
+            else:
+                vgg = self.build_vgg(loss['vgg_indices'], loss['vgg_weights'])
+            self.vgg = vgg.to(self.device)
         self.sync_ema()
         self.window_stats = None
         accelerator.register_for_checkpointing(self.ema_flownet, self.ema_encoder)

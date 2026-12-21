@@ -4,11 +4,10 @@ import sys
 
 import pytest
 import torch
-from torch import nn
 
 from model.flownet import FlowNetCascade, FlowNetOutput
 from model.trainer import Trainer
-from model.vgg import VGGPerceptualLoss
+from model.vgg import TapLoss
 from train import parse_args
 
 WIDTHS = (8, 8, 8, 8, 8)
@@ -63,10 +62,9 @@ def test_level_res_with_real_pyramid_and_truncated_inference():
 
 
 def test_added_stage_supervision_has_gradient_only_at_selected_outputs():
-    class ToyPerceptual(VGGPerceptualLoss):
+    class ToyPerceptual(TapLoss):
         def __init__(self):
-            nn.Module.__init__(self)
-            self.layer_weights = [1.0]
+            super().__init__([1.0])
 
         def features(self, x):
             return [x[:, :, ::2, ::2]]

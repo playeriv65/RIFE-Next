@@ -208,7 +208,8 @@ class MixSampler(Sampler):
     resumed run sees the same samples as an uninterrupted one.
     """
 
-    def __init__(self, dataset, weights, rank, world_size, seed):
+    def __init__(self, dataset, weights, rank, world_size, seed, batch_size=None):
+        self.batch_size = batch_size
         self.dataset_of = np.asarray(dataset.dataset_of)
         self.weights = [weights[name] for name in dataset.names]
         self.rank, self.world_size, self.seed, self.epoch = rank, world_size, seed, 0
@@ -219,7 +220,10 @@ class MixSampler(Sampler):
         self.epoch = epoch
 
     def __len__(self):
-        return (self.total + self.world_size - 1) // self.world_size
+        size = (self.total + self.world_size - 1) // self.world_size
+        if self.batch_size:  # whole batches: the wrap-around padding below fills the last one
+            size = (size + self.batch_size - 1) // self.batch_size * self.batch_size
+        return size
 
     def __iter__(self):
         rng = np.random.default_rng((self.seed, self.epoch))

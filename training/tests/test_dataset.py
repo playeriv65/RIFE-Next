@@ -67,6 +67,18 @@ def test_sampler_is_deterministic_and_covers_the_mix(root):
     assert list(again) == b[0]
 
 
+def test_sampler_pads_to_whole_batches_only_when_asked(root):
+    path, policies = root
+    mix = parse_mix('vimeo_triplet:1,seven:1.5')
+    train = FrameDataset(path, mix, 'train', policies)
+    plain = MixSampler(train, mix, 0, 1, 5)
+    padded = MixSampler(train, mix, 0, 1, 5, batch_size=8)
+    assert len(plain) == 16 and len(padded) == 16
+    odd = MixSampler(train, mix, 0, 2, 5, batch_size=3)
+    assert len(odd) == 9 and len(list(odd)) == 9  # 8 per rank, padded to 3 whole batches
+    assert len(MixSampler(train, mix, 0, 2, 5)) == 8
+
+
 def test_vimeo_converter(tmp_path):
     import cv2
 

@@ -41,8 +41,23 @@ DEFAULT_EPOCHS = 100
 SCHEDULE_KEYS = frozenset({'epoch_total', 'steps', 'extend_from_epoch', 'lr_shape'})
 
 
-def config_differences(source, current):
-    """{key: (source value, current value)} for the keys outside SCHEDULE_KEYS that differ."""
+# Differences `--init_from_allow` can admit: the loss recipe (`loss`) and the parallel layout.
+BRANCH_ALLOW = ('loss', 'world_size', 'batch_size')
+
+
+def without_allowed(config, allow):
+    config = dict(config)
+    for key in allow:
+        if key == 'loss':
+            config['recipe'] = {k: v for k, v in config['recipe'].items() if k != 'loss'}
+        else:
+            config.pop(key, None)
+    return config
+
+
+def config_differences(source, current, allow=()):
+    """{key: (source value, current value)} for the keys outside SCHEDULE_KEYS (and `allow`) that differ."""
+    source, current = without_allowed(source, allow), without_allowed(current, allow)
     keys = (source.keys() | current.keys()) - SCHEDULE_KEYS
     return {
         k: (source.get(k), current.get(k)) for k in sorted(keys) if source.get(k) != current.get(k)
@@ -70,9 +85,9 @@ class TrainState:
     def state_dict(self):
         return {k: v for k, v in vars(self).items() if not k.startswith('_')}
 
-    def branch_from(self, path):
+    def branch_from(self, path, allow=()):
         """Start fresh from the checkpoint at `path`: refuse a run that differs from it (outside the
-        schedule), record the branch point, and make the next load_state_dict accept it."""
+        schedule and the `allow` keys), record the branch point, and make the next load_state_dict accept it."""
         found = [
             state
             for name in sorted(os.listdir(path))
@@ -85,7 +100,7 @@ class TrainState:
         if len(found) != 1:
             raise SystemExit(f'--init_from {path}: expected one TrainState, found {len(found)}')
         source = found[0]
-        differences = config_differences(source['config'], self.config)
+        differences = config_differences(source['config'], self.config, allow)
         if differences:
             raise SystemExit(
                 f'--init_from {path} differs from this run (key: (source, current)): {differences}'
@@ -377,7 +392,12 @@ def train(trainer, accelerator, recipe):
     mix = parse_mix(args.datasets)
     dataset = FrameDataset(args.train_root, mix, 'train', args.dataset_policies)
     sampler = MixSampler(
-        dataset, mix, accelerator.process_index, accelerator.num_processes, args.seed
+        dataset,
+        mix,
+        accelerator.process_index,
+        accelerator.num_processes,
+        args.seed,
+        args.batch_size if args.whole_batches else None,
     )
     train_data = TrainingLoader(dataset, sampler, args.batch_size, args.num_workers)
     step_per_epoch = len(train_data)
@@ -425,7 +445,7 @@ def train(trainer, accelerator, recipe):
     resume = latest_checkpoint()
     branching = resume is None and args.init_from is not None
     if branching:
-        state.branch_from(args.init_from)
+        state.branch_from(args.init_from, args.init_from_allow)
         # Fail before loading if the schedule cannot start at the branch point.
         scheduled_learning_rate(state.config, state.branch['step'], state.branch)
         resume = args.init_from
@@ -612,7 +632,8 @@ def train(trainer, accelerator, recipe):
             )
             review.publish(final=state.epoch == epochs or stopping)
         pausing = pausing or pause_requested(accelerator, pause_file)
-        if stopping or pausing:
+        finished = bool(args.stop_after_epoch) and state.epoch >= args.stop_after_epoch
+        if stopping or pausing or finished:
             if main:
                 if pausing:
                     os.unlink(pause_file)
@@ -653,6 +674,12 @@ def parse_args():
         default=8,
         type=int,
         help='per GPU; each batch is trained together with its mirror (2x)',
+    )
+    parser.add_argument(
+        '--whole_batches',
+        action='store_true',
+        help="pad each rank's epoch list to a whole number of batches (no dropped samples); needed to match "
+        'the steps per epoch of runs that were padded by a launcher',
     )
     parser.add_argument(
         '--datasets', default='vimeo_triplet', help='name[:weight],... (see dataset.py)'
@@ -754,6 +781,14 @@ def parse_args():
         'checkpoint',
     )
     parser.add_argument(
+        '--init_from_allow',
+        nargs='*',
+        default=[],
+        choices=BRANCH_ALLOW,
+        help="differences from the --init_from run that are admitted: 'loss' (recipe [loss] table), "
+        "'world_size' and 'batch_size' (the optimiser and EMA state do not depend on them)",
+    )
+    parser.add_argument(
         '--lr_shape',
         default=COSINE,
         choices=LR_SHAPES,
@@ -773,6 +808,12 @@ def parse_args():
         'APIs only, runs anywhere. Same objective, same checkpoints (docs/train_speed.md).',
     )
     parser.add_argument('--seed', default=1234, type=int)
+    parser.add_argument(
+        '--stop_after_epoch',
+        default=0,
+        type=int,
+        help='exit 0 after completing this epoch (the schedule stays that of --epoch; 0 = run to the end)',
+    )
     parser.add_argument(
         '--stop_at',
         default=0,
