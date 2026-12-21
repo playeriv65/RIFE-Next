@@ -199,6 +199,19 @@ def latest_checkpoint():
     return path
 
 
+def require_rng_restored(path, rank):
+    """Accelerate logs a failed RNG restore at info level and goes on; the run would then draw other pyramids and crops
+    than the one it continues."""
+    name = os.path.join(path, f'random_states_{rank}.pkl')
+    if not os.path.isfile(name):
+        raise SystemExit(f'{path} holds no RNG state for rank {rank}: the source ran fewer ranks')
+    if (
+        torch.load(name, map_location='cpu', weights_only=False)['random_state']
+        != random.getstate()
+    ):
+        raise SystemExit(f'{name}: the RNG state was not restored')
+
+
 def write_run_config(recipe, accelerator, branch=None):
     """Persist a fresh run or a successfully validated resume."""
     commit = subprocess.run(
@@ -216,6 +229,9 @@ def write_run_config(recipe, accelerator, branch=None):
                 'recipe': recipe,
                 'commit': commit,
                 'world_size': accelerator.num_processes,
+                'device': torch.cuda.get_device_name() if torch.cuda.is_available() else 'cpu',
+                'cudnn_allow_tf32': torch.backends.cudnn.allow_tf32,
+                'torch': torch.__version__,
                 'branch': branch,
             },
             f,
@@ -398,7 +414,7 @@ def train(trainer, accelerator, recipe):
         accelerator.process_index,
         accelerator.num_processes,
         args.seed,
-        args.batch_size if args.whole_batches else None,
+        batch_size=args.batch_size if args.whole_batches else None,
     )
     train_data = TrainingLoader(dataset, sampler, args.batch_size, args.num_workers)
     step_per_epoch = len(train_data)
@@ -455,6 +471,7 @@ def train(trainer, accelerator, recipe):
         # Restores student, AdamW moments, EMA weights, Python/NumPy/torch/CUDA RNG of every rank
         # and `state`. A branch (--init_from) reads the source checkpoint and never writes to it.
         accelerator.load_state(resume)
+        require_rng_restored(resume, accelerator.process_index)
         if state.epoch < epochs and state.step != state.epoch * step_per_epoch:
             progress = torch.load(
                 os.path.join(resume, f'progress_{accelerator.process_index}.pt'),
@@ -499,6 +516,10 @@ def train(trainer, accelerator, recipe):
     if state.epoch >= epochs:
         if main:
             print(f'training already complete ({epochs} epochs)', flush=True)
+        return
+    if args.stop_after_epoch and state.epoch >= args.stop_after_epoch:
+        if main:
+            print(f'epoch {state.epoch} is complete, --stop_after_epoch reached', flush=True)
         return
     step = state.step
     if main:
@@ -805,8 +826,9 @@ def parse_args():
         '--trainer',
         choices=sorted(TRAINERS),
         default='fast',
-        help='fast: fp16 tensor-core VGG and Gram (needs Turing or newer); standard: fp32 VGG, public PyTorch '
-        'APIs only, runs anywhere. Same objective, same checkpoints (docs/train_speed.md).',
+        help='fast: fp16-weight VGG and tensor-core Gram (needs Turing or newer); standard: VGG under fp16 '
+        'autocast, fp32 Gram, public PyTorch APIs only, runs anywhere. Same objective, same checkpoints '
+        '(docs/train_speed.md).',
     )
     parser.add_argument('--seed', default=1234, type=int)
     parser.add_argument(

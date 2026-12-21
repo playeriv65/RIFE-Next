@@ -48,6 +48,7 @@ def test_extra_validation_keeps_training_rng():
 
 def train_args(recipe, size):
     return [
+        '--trainer', 'standard',
         '--epoch', '3',
         '--batch_size', '2',
         '--num_workers', '0',

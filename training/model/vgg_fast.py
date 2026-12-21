@@ -58,9 +58,6 @@ class FastVGGPerceptualLoss(VGGPerceptualLoss):
 
     @staticmethod
     def gram(f):
-        """Gram matrix [n, c, c] of fp16-origin feature maps, normalised by h * w, on tensor cores (CUDA); fp32
-        elsewhere."""
-        if not f.is_cuda:
-            return VGGPerceptualLoss.gram(f)
+        """Gram matrix [n, c, c] of fp16-origin feature maps, normalised by h * w, on tensor cores (CUDA only)."""
         h, w = f.shape[2:]
         return _GramFp16.apply(f, bands_of(h, w)) / (h * w)
