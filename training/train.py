@@ -305,34 +305,41 @@ def validation_generator(seed, epoch, previous_interval, terminal):
 
 @torch.no_grad()
 def evaluate(trainer, val_data, lpips_fn, milo_fn, accelerator, step, epoch, writer):
-    """Held-out loss terms, PSNR and LPIPS(alex) of the EMA flow network, sharded over ranks."""
+    """Held-out loss terms, PSNR and LPIPS(alex) of the EMA flow network, sharded over ranks. The scores of `--eval_blocks`
+    are reported as `<metric>_block<i>`, those of the last block at `--eval_last_scales` as `<metric>_block<last>_scale<s>`."""
     start = time.time()
     names = None
     sums = None
     from model.eval_review import render_review, write_review
 
     blocks = tuple(args.eval_blocks)
+    coarse_scales = trainer.recipe['student_scale']['default'][:-1]
     review_batches = []
     review_metrics = getattr(args, 'review_metrics', hasattr(val_data, 'dataset'))
     for data in val_data:
         imgs, gt, timestep = to_batch(data, accelerator.device)
         out, losses = trainer.evaluation_output(imgs, gt, timestep)
         pred, tea = out.merged[-1], out.teacher_merged[0]
+        last = f'block{len(out.merged) - 1}'
+        if any(i >= len(out.merged) - 1 for i in blocks):
+            raise ValueError('--eval_blocks must select intermediate outputs')
+        others = {f'block{i}': out.merged[i] for i in blocks}
+        for s in args.eval_last_scales:
+            rerun = trainer.ema_flownet(imgs, timestep, scale=[*coarse_scales, s])
+            others[f'{last}_scale{s}'] = rerun.merged[-1]
         if names is None:
             names = list(losses)
-            if any(i >= len(out.merged) - 1 for i in blocks):
-                raise ValueError('--eval_blocks must select intermediate outputs')
             sums = torch.zeros(
-                5 + len(names) + 3 * len(blocks), device=accelerator.device, dtype=torch.float64
+                5 + len(names) + 3 * len(others), device=accelerator.device, dtype=torch.float64
             )
         b = gt.shape[0]
         mse = ((pred - gt) ** 2).mean((1, 2, 3))
         mse_tea = ((tea - gt) ** 2).mean((1, 2, 3))
         # Frames are BGR; LPIPS expects RGB in [-1, 1].
         lp = lpips_fn(pred.flip(1) * 2 - 1, gt.flip(1) * 2 - 1).flatten()
-        milo = milo_fn([pred, *(out.merged[i] for i in blocks)], gt, per_sample=True)
+        milo = milo_fn([pred, *others.values()], gt, per_sample=True)
         psnr = -10 * torch.log10(mse)
-        block_scores = {f'block{len(out.merged) - 1}': torch.stack((psnr, lp, milo[0]), dim=1)}
+        block_scores = {last: torch.stack((psnr, lp, milo[0]), dim=1)}
         sums[0] += b
         sums[1] += psnr.sum()
         sums[2] += (-10 * torch.log10(mse_tea)).sum()
@@ -340,8 +347,7 @@ def evaluate(trainer, val_data, lpips_fn, milo_fn, accelerator, step, epoch, wri
         sums[4] += milo[0].double().sum()
         for j, k in enumerate(names):
             sums[5 + j] += losses[k].double() * b
-        for j, i in enumerate(blocks):
-            frame = out.merged[i]
+        for j, (name, frame) in enumerate(others.items()):
             offset = 5 + len(names) + 3 * j
             mse_stage = ((frame - gt) ** 2).mean((1, 2, 3))
             psnr_stage = -10 * torch.log10(mse_stage)
@@ -349,7 +355,8 @@ def evaluate(trainer, val_data, lpips_fn, milo_fn, accelerator, step, epoch, wri
             sums[offset] += psnr_stage.sum()
             sums[offset + 1] += lp_stage.sum()
             sums[offset + 2] += milo[j + 1].double().sum()
-            block_scores[f'block{i}'] = torch.stack((psnr_stage, lp_stage, milo[j + 1]), dim=1)
+            if j < len(blocks):  # the review set compares blocks of one pass
+                block_scores[name] = torch.stack((psnr_stage, lp_stage, milo[j + 1]), dim=1)
         if review_metrics:
             packed = torch.stack(tuple(block_scores.values())).cpu()
             review_batches.append(
@@ -374,11 +381,11 @@ def evaluate(trainer, val_data, lpips_fn, milo_fn, accelerator, step, epoch, wri
         'milo': sums[4].item() / n,
     }
     metrics.update({k: sums[5 + j].item() / n for j, k in enumerate(names)})
-    for j, i in enumerate(blocks):
+    for j, name in enumerate(others):
         offset = 5 + len(names) + 3 * j
-        metrics[f'psnr_block{i}'] = sums[offset].item() / n
-        metrics[f'lpips_alex_block{i}'] = sums[offset + 1].item() / n
-        metrics[f'milo_block{i}'] = sums[offset + 2].item() / n
+        metrics[f'psnr_{name}'] = sums[offset].item() / n
+        metrics[f'lpips_alex_{name}'] = sums[offset + 1].item() / n
+        metrics[f'milo_{name}'] = sums[offset + 2].item() / n
     metrics['eval_time_s'] = time.time() - start
     if review_metrics:
         dataset = val_data.dataset
@@ -761,6 +768,14 @@ def parse_args():
         help='zero-based intermediate block indices to score alongside the final output',
     )
     parser.add_argument(
+        '--eval_last_scales',
+        default=[],
+        nargs='+',
+        type=int,
+        help='also score the final output with the last block at these scales (the other blocks keep the default pyramid), '
+        'for a network trained at several',
+    )
+    parser.add_argument(
         '--val_size',
         default=[256, 384],
         nargs=2,
@@ -867,6 +882,10 @@ def parse_args():
                 args.epoch = json.load(f)['args']['epoch']
     if any(i < 0 for i in args.eval_blocks) or len(set(args.eval_blocks)) != len(args.eval_blocks):
         parser.error('--eval_blocks must contain unique non-negative block numbers')
+    if any(s < 1 for s in args.eval_last_scales) or len(set(args.eval_last_scales)) != len(
+        args.eval_last_scales
+    ):
+        parser.error('--eval_last_scales must contain unique positive scales')
     if args.init_from is not None and args.extend_from_epoch:
         parser.error('--init_from and --extend_from_epoch are different restarts; pick one')
     if args.lr_shape != COSINE and args.init_from is None:
