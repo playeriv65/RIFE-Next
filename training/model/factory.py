@@ -32,9 +32,9 @@ def build_flownet(recipe):
             raise ValueError(f'{key} requires FlowNetCascade')
     if 'output_sampling' in arch:
         raise ValueError(
-            'arch.output_sampling was removed: FlowNetCascade always samples its output with Catmull-Rom'
+            'arch.output_sampling was removed: arch.output_kernel selects catmull_rom (default) or bspline9'
         )
-    for key in ('depths', 'dilations'):
+    for key in ('depths', 'dilations', 'output_kernel'):
         if key in arch and ('candidate' in arch or switches['feature_pyramid']):
             raise ValueError(f'arch.{key} requires FlowNetCascade')
     if arch.get('candidate') in LOWRES:
@@ -61,6 +61,7 @@ def build_flownet(recipe):
         cascade=arch.get('cascade', 'full'),
         depths=arch.get('depths', (8,) * 5),
         dilations=arch.get('dilations'),
+        output_kernel=arch.get('output_kernel', 'catmull_rom'),
         **switches,
     )
 

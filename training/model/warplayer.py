@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as F
 
 _GRIDS = {}
 
@@ -33,10 +34,18 @@ def catmull_rom_weights(t):
     return (w0, w1, 1 - w0 - w1 - w3, w3), (d0, d1, -d0 - d1 - d3, d3)
 
 
-@torch.compile
-def _catmull_rom_sample(image, flow):
-    """The sampled frames [B, C, H, W] and their derivatives in the x and y flow. Compiled because the 16 pixels of
-    every sample would otherwise each be written out as a separate map."""
+def bspline_weights(t):
+    """`catmull_rom_weights` of the cubic B-spline."""
+    u = 1 - t
+    w0, w1, w3 = u * u * u / 6, 2 / 3 + t * t * (0.5 * t - 1), t * t * t / 6
+    d0, d1, d3 = -0.5 * u * u, t * (1.5 * t - 2), 0.5 * t * t
+    return (w0, w1, 1 - w0 - w1 - w3, w3), (d0, d1, -d0 - d1 - d3, d3)
+
+
+def _cubic_sample(image, flow, weights):
+    """The sampled frames [B, C, H, W] and their derivatives in the x and y flow, for the 4-tap kernel `weights`. Compiled
+    (one compiled function per kernel) because the 16 pixels of every sample would otherwise each be written out as a
+    separate map."""
     b, c, h, w = image.shape
     rows = torch.arange(h, device=flow.device, dtype=flow.dtype).view(1, h, 1)
     cols = torch.arange(w, device=flow.device, dtype=flow.dtype).view(1, 1, w)
@@ -45,8 +54,8 @@ def _catmull_rom_sample(image, flow):
     inside_y = ((y >= 0) & (y <= h - 1))[:, None]
     x, y = x.clamp(0, w - 1), y.clamp(0, h - 1)
     x0, y0 = x.floor(), y.floor()
-    wx, dx = catmull_rom_weights((x - x0)[:, None])
-    wy, dy = catmull_rom_weights((y - y0)[:, None])
+    wx, dx = weights((x - x0)[:, None])
+    wy, dy = weights((y - y0)[:, None])
     x0, y0 = x0.long(), y0.long()
     pixels = image.flatten(2)
     out = slope_x = slope_y = 0
@@ -65,14 +74,24 @@ def _catmull_rom_sample(image, flow):
     return out.clamp(0, 1), slope_x * (kept & inside_x), slope_y * (kept & inside_y)
 
 
-class _CatmullRom(torch.autograd.Function):
-    """Keeps only the flow derivatives for the backward pass."""
+@torch.compile
+def _catmull_rom_sample(image, flow):
+    return _cubic_sample(image, flow, catmull_rom_weights)
+
+
+@torch.compile
+def _bspline_sample(coefficients, flow):
+    return _cubic_sample(coefficients, flow, bspline_weights)
+
+
+class _CubicWarp(torch.autograd.Function):
+    """Keeps only the flow derivatives of `sample` for the backward pass."""
 
     @staticmethod
-    def forward(ctx, image, flow):
+    def forward(ctx, image, flow, sample):
         if ctx.needs_input_grad[0]:
-            raise ValueError('warp_catmull_rom has no gradient for the image')
-        out, *slopes = _catmull_rom_sample(image, flow)
+            raise ValueError('the cubic warps have no gradient for the image')
+        out, *slopes = sample(image, flow)
         if ctx.needs_input_grad[1]:
             ctx.save_for_backward(*slopes)
         return out
@@ -80,11 +99,35 @@ class _CatmullRom(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         slope_x, slope_y = ctx.saved_tensors
-        return None, torch.stack(((grad * slope_x).sum(1), (grad * slope_y).sum(1)), 1)
+        return None, torch.stack(((grad * slope_x).sum(1), (grad * slope_y).sum(1)), 1), None
 
 
 def warp_catmull_rom(image, flow):
     """Backward-warp frames in [0, 1] by `flow` (pixels) with Catmull-Rom sampling and border padding. The result is
     clipped to [0, 1], as in the fused inference kernel. `grid_sample` only offers the a = -0.75 cubic. Differentiable
     in the flow only."""
-    return _CatmullRom.apply(image, flow)
+    return _CubicWarp.apply(image, flow, _catmull_rom_sample)
+
+
+# Interpolating with the cubic B-spline takes the frame's B-spline coefficients: the frame filtered along each axis with the
+# inverse of the sampled kernel [1, 4, 1] / 6, which is proportional to (sqrt(3) - 2) ** |k|. Cut to 9 taps of unit sum.
+BSPLINE9_TAPS = [(3**0.5 - 2) ** abs(k) for k in range(-4, 5)]
+BSPLINE9_TAPS = [tap / sum(BSPLINE9_TAPS) for tap in BSPLINE9_TAPS]
+
+
+@torch.compile
+def bspline9_coefficients(image):
+    """Coefficients of frames [B, C, H, W] for `warp_bspline`, replicated borders. A sum instead of a convolution, which
+    would run in TF32 where the hardware has it."""
+    h, w = image.shape[-2:]
+    r = len(BSPLINE9_TAPS) // 2
+    x = F.pad(image, (r, r, 0, 0), mode='replicate')
+    x = sum(tap * x[..., k : k + w] for k, tap in enumerate(BSPLINE9_TAPS))
+    x = F.pad(x, (0, 0, r, r), mode='replicate')
+    return sum(tap * x[..., k : k + h, :] for k, tap in enumerate(BSPLINE9_TAPS))
+
+
+def warp_bspline(coefficients, flow):
+    """`warp_catmull_rom` with cubic B-spline interpolation of the frames that `coefficients` were computed from. Only the
+    sampled result is clipped to [0, 1]; the coefficients exceed that range."""
+    return _CubicWarp.apply(coefficients, flow, _bspline_sample)

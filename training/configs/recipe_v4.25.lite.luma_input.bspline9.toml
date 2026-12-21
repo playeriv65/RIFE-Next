@@ -1,0 +1,5 @@
+base = "recipe_v4.25.lite.luma_input.toml"
+
+[arch]
+# Output frames are sampled with cubic B-spline interpolation (9-tap prefilter, then 4 x 4 pixels) instead of Catmull-Rom.
+output_kernel = "bspline9"

@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from model.warplayer import warp, warp_catmull_rom
+from model.warplayer import bspline9_coefficients, warp, warp_bspline, warp_catmull_rom
 
 
 def conv(in_planes, out_planes, kernel_size=3, stride=1, padding=1, dilation=1):
@@ -182,8 +182,8 @@ def finish_cascade(
     teacher,
     cons_weight,
     warp_fn,
-    img0,
-    img1,
+    source0,
+    source1,
     gt,
     timestep,
     timestep_label,
@@ -201,8 +201,9 @@ def finish_cascade(
 
     `flow_list[i]` = accumulated flow after block i, `mask_list[i]` its mask logits, `feat_list[i]`
     its first feat channel, all at full resolution; `warped[i]` = (img0, img1) sampled for the output
-    with block i's flow, `warp_fn` does the same for the teachers; `warped_feats` = (f0, f1) warped by the last flow at full resolution; `last_feat` = the last
-    block's 8 feat channels. Without gt (inference, `gt.shape[1] == 0`) only the blended frames form.
+    with block i's flow; `warp_fn(source0, flow)` does the same for the teachers, `source0` / `source1` being the frames as it
+    reads them (the frames themselves, or their B-spline coefficients); `warped_feats` = (f0, f1) warped by the last flow at
+    full resolution; `last_feat` = the last block's 8 feat channels. Without gt (inference, `gt.shape[1] == 0`) only the blended frames form.
     """
     has_gt = gt.shape[1] == 3
     n = len(flow_list)
@@ -220,8 +221,8 @@ def finish_cascade(
         for i in range(n):
             flow_teacher += conf[:, i : i + 1] * flow_list[i]
             mask_teacher += conf[:, i : i + 1] * mask_list[i]
-        warped_img0_teacher = warp_fn(img0, flow_teacher[:, :2])
-        warped_img1_teacher = warp_fn(img1, flow_teacher[:, 2:4])
+        warped_img0_teacher = warp_fn(source0, flow_teacher[:, :2])
+        warped_img1_teacher = warp_fn(source1, flow_teacher[:, 2:4])
         mask_teacher = torch.sigmoid(mask_teacher)
         merged_teacher = warped_img0_teacher * mask_teacher + warped_img1_teacher * (
             1 - mask_teacher
@@ -238,8 +239,8 @@ def finish_cascade(
         )
         flow_teacher2 = flow + flow_d
         mask_teacher2 = torch.sigmoid(mask_teacher2)
-        warped_img0_teacher = warp_fn(img0, flow_teacher2[:, :2])
-        warped_img1_teacher = warp_fn(img1, flow_teacher2[:, 2:4])
+        warped_img0_teacher = warp_fn(source0, flow_teacher2[:, :2])
+        warped_img1_teacher = warp_fn(source1, flow_teacher2[:, 2:4])
         merged_teacher2 = warped_img0_teacher * mask_teacher2 + warped_img1_teacher * (
             1 - mask_teacher2
         )
@@ -253,7 +254,7 @@ def finish_cascade(
         # The students chase the detached teacher flows. A target beyond the frame extent is meaningless (it samples
         # only the border), so it is clamped to it; the epsilon keeps the gradient of the norm finite where student
         # and target coincide (both saturated at the bound, or exactly equal).
-        extent = float(max(img0.shape[2:]))
+        extent = float(max(gt.shape[2:]))
         target1 = flow_teacher.detach().clamp(-extent, extent)
         target2 = flow_teacher2.detach().clamp(-extent, extent)
     for i in range(n):
@@ -286,6 +287,9 @@ def finish_cascade(
     )
 
 
+OUTPUT_KERNELS = ('catmull_rom', 'bspline9')
+
+
 class FlowNetCascade(nn.Module):
     def __init__(
         self,
@@ -298,6 +302,7 @@ class FlowNetCascade(nn.Module):
         depths=(8, 8, 8, 8, 8),
         dilations=None,
         area_downsample=False,
+        output_kernel='catmull_rom',
     ):
         """`area_downsample`: every block input is downsampled by area averaging (`area_resize`) instead of bilinear point
         samples: in `full` the block's whole input at 1/scale, in `level_res` the images and Encoder features of each
@@ -306,15 +311,21 @@ class FlowNetCascade(nn.Module):
         `dilations`: per block, the dilation of each of its ResConv layers (padding = dilation); default all 1.
         `luma_input`: the encoder and the student blocks see only the Y plane of the frames; the
         blended output, the gt-guided teacher and the time predictor stay in color.
-        The blended frames of every block and both teachers sample the input frames with Catmull-Rom;
-        the warps a block reads are bilinear."""
+        `output_kernel`: how the blended frames of every block and both teachers sample the input frames: `catmull_rom`, or
+        `bspline9`, the cubic B-spline with a 9-tap prefilter. The weights do not tell which one they were trained with.
+        The warps a block reads are bilinear."""
         super().__init__()
         if cascade not in ('full', 'level_res'):
             raise ValueError(f'unknown cascade {cascade!r}')
+        if output_kernel not in OUTPUT_KERNELS:
+            raise ValueError(
+                f'unknown output_kernel {output_kernel!r}; choose from {OUTPUT_KERNELS}'
+            )
         self.cons_weight = cons_weight
         self.cascade = cascade
         self.residual_mask = residual_mask
         self.area_downsample = area_downsample
+        self.output_kernel = output_kernel
         self.luma_input = luma_input
         self.image_channels = 1 if luma_input else 3
         pair = 2 * self.image_channels
@@ -350,6 +361,16 @@ class FlowNetCascade(nn.Module):
     def level_input(self, source, scale, size):
         """A frame's block image and features [B, c + 4, h, w] for a block at 1/scale: resized full-resolution maps."""
         return area_resize(source, size) if self.area_downsample else self.resize(source, size)
+
+    def output_source(self, img):
+        """A frame as `output_warp` reads it, prepared once per frame."""
+        return bspline9_coefficients(img) if self.output_kernel == 'bspline9' else img
+
+    def output_warp(self, source, flow):
+        """A frame sampled for the blended output (`output_kernel`)."""
+        if self.output_kernel == 'bspline9':
+            return warp_bspline(source, flow)
+        return warp_catmull_rom(source, flow)
 
     def block_image(self, img):
         """What the student blocks see of a BGR frame."""
@@ -406,6 +427,7 @@ class FlowNetCascade(nn.Module):
         encoded0 = self.encode(img0)
         encoded1 = self.encode(img1)
         f0, f1 = self.full_features(encoded0), self.full_features(encoded1)
+        source0, source1 = self.output_source(img0), self.output_source(img1)
 
         timestep = timestep_maps(x, timestep)
         timestep_label = timestep.clone()
@@ -438,7 +460,7 @@ class FlowNetCascade(nn.Module):
             feat_list = [self.resize(f[:, :1], size) for f in feats]
             feat = self.resize(feats[-1], size)
             warped = [
-                (warp_catmull_rom(img0, f[:, :2]), warp_catmull_rom(img1, f[:, 2:]))
+                (self.output_warp(source0, f[:, :2]), self.output_warp(source1, f[:, 2:]))
                 for f in flow_list
             ]
             flow = flow_list[-1]
@@ -481,14 +503,14 @@ class FlowNetCascade(nn.Module):
             warped_f0 = warp(f0, flow[:, :2])
             warped_f1 = warp(f1, flow[:, 2:4])
             warped.append(
-                (warp_catmull_rom(img0, flow[:, :2]), warp_catmull_rom(img1, flow[:, 2:4]))
+                (self.output_warp(source0, flow[:, :2]), self.output_warp(source1, flow[:, 2:4]))
             )
         return finish_cascade(
             self.teacher,
             self.cons_weight,
-            warp_catmull_rom,
-            img0,
-            img1,
+            self.output_warp,
+            source0,
+            source1,
             gt,
             timestep,
             timestep_label,
