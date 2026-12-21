@@ -37,6 +37,17 @@ def luma(x):
     return LUMA_BGR[0] * b + LUMA_BGR[1] * g + LUMA_BGR[2] * r
 
 
+def area_resize(x, size):
+    """Anti-aliased downsample of [B, C, H, W] to `size`: box average when the factor is the same integer on both axes
+    (`avg_pool2d`), else bilinear with `antialias=True`. A target at least as large as the input is plain bilinear."""
+    h, w = x.shape[-2:]
+    if (h, w) == tuple(size):
+        return x
+    if h % size[0] == 0 and w % size[1] == 0 and h // size[0] == w // size[1]:
+        return F.avg_pool2d(x, h // size[0])
+    return F.interpolate(x, size=size, mode='bilinear', align_corners=False, antialias=True)
+
+
 class Encoder(nn.Module):
     """Per-image feature encoder (4 channels at full resolution). With `luma_input` it reads only
     the Y plane of the BGR frame it is given."""
@@ -92,14 +103,24 @@ class IFBlock(nn.Module):
     def decode(self, x):
         return self.lastconv(self.convblock(self.conv0(x)))
 
-    def forward(self, x, flow, scale=1):
-        x = F.interpolate(x, scale_factor=1.0 / scale, mode='bilinear', align_corners=False)
+    def forward(self, x, flow, scale=1, area=False):
+        """`area`: downsample the inputs (images, features, mask, flow) by averaging instead of bilinear point samples."""
+        if area:
+            size = (int(x.shape[2] / scale), int(x.shape[3] / scale))
+            x = area_resize(x, size)
+        else:
+            x = F.interpolate(x, scale_factor=1.0 / scale, mode='bilinear', align_corners=False)
         if flow is not None:
-            flow = (
-                F.interpolate(flow, scale_factor=1.0 / scale, mode='bilinear', align_corners=False)
-                * 1.0
-                / scale
-            )
+            if area:
+                flow = area_resize(flow, size) / scale
+            else:
+                flow = (
+                    F.interpolate(
+                        flow, scale_factor=1.0 / scale, mode='bilinear', align_corners=False
+                    )
+                    * 1.0
+                    / scale
+                )
             x = torch.cat((x, flow), 1)
         tmp = self.decode(x)
         tmp = F.interpolate(tmp, scale_factor=scale, mode='bilinear', align_corners=False)
@@ -276,8 +297,12 @@ class FlowNetCascade(nn.Module):
         luma_input=False,
         depths=(8, 8, 8, 8, 8),
         dilations=None,
+        area_downsample=False,
     ):
-        """`depths`: number of ResConv layers in each of the five student blocks (the teacher keeps 8).
+        """`area_downsample`: every block input is downsampled by area averaging (`area_resize`) instead of bilinear point
+        samples: in `full` the block's whole input at 1/scale, in `level_res` the images and Encoder features of each
+        level; flow and mask upsampling are unchanged.
+        `depths`: number of ResConv layers in each of the five student blocks (the teacher keeps 8).
         `dilations`: per block, the dilation of each of its ResConv layers (padding = dilation); default all 1.
         `luma_input`: the encoder and the student blocks see only the Y plane of the frames; the
         blended output, the gt-guided teacher and the time predictor stay in color.
@@ -289,6 +314,7 @@ class FlowNetCascade(nn.Module):
         self.cons_weight = cons_weight
         self.cascade = cascade
         self.residual_mask = residual_mask
+        self.area_downsample = area_downsample
         self.luma_input = luma_input
         self.image_channels = 1 if luma_input else 3
         pair = 2 * self.image_channels
@@ -323,7 +349,7 @@ class FlowNetCascade(nn.Module):
 
     def level_input(self, source, scale, size):
         """A frame's block image and features [B, c + 4, h, w] for a block at 1/scale: resized full-resolution maps."""
-        return self.resize(source, size)
+        return area_resize(source, size) if self.area_downsample else self.resize(source, size)
 
     def block_image(self, img):
         """What the student blocks see of a BGR frame."""
@@ -434,6 +460,7 @@ class FlowNetCascade(nn.Module):
                     ),
                     flow,
                     scale=scale[i],
+                    area=self.area_downsample,
                 )
                 flow = flow + flow_d
                 mask = mask + mask_out if self.residual_mask else mask_out
@@ -444,6 +471,7 @@ class FlowNetCascade(nn.Module):
                     ),
                     None,
                     scale=scale[i],
+                    area=self.area_downsample,
                 )
             mask_list.append(mask)
             flow_list.append(flow)

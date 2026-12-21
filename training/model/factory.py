@@ -22,7 +22,8 @@ def build_flownet(recipe):
     arch = recipe['arch']
     cons = recipe['loss']['cons_weight']
     switches = {
-        key: arch.get(key, False) for key in ('residual_mask', 'luma_input', 'feature_pyramid')
+        key: arch.get(key, False)
+        for key in ('residual_mask', 'luma_input', 'feature_pyramid', 'area_downsample')
     }
     for key, value in switches.items():
         if not isinstance(value, bool):
@@ -43,6 +44,8 @@ def build_flownet(recipe):
     if 'candidate' in arch:
         return LightCascade(_light_cfg(arch), teacher_width=arch['teacher_width'], cons_weight=cons)
     if switches.pop('feature_pyramid'):
+        if switches['area_downsample']:
+            raise ValueError('area_downsample is not defined for feature_pyramid')
         if not switches['luma_input'] or arch.get('cascade', 'level_res') != 'level_res':
             raise ValueError('feature_pyramid requires luma_input and the level_res cascade')
         return FeaturePyramidNet(
