@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn.functional as F
 
@@ -86,28 +88,33 @@ def _bspline_sample(coefficients, flow):
 
 
 class _CubicWarp(torch.autograd.Function):
-    """Keeps only the flow derivatives of `sample` for the backward pass."""
+    """Keeps only the flow derivatives of `sample` for the backward pass: with `blurred` the mean of them and of those of the
+    blurred frame."""
 
     @staticmethod
-    def forward(ctx, image, flow, sample):
+    def forward(ctx, image, flow, sample, blurred):
         if ctx.needs_input_grad[0]:
             raise ValueError('the cubic warps have no gradient for the image')
         out, *slopes = sample(image, flow)
         if ctx.needs_input_grad[1]:
+            if blurred is not None:
+                _, *wide = _catmull_rom_sample(blurred, flow)
+                slopes = [(a + b) / 2 for a, b in zip(slopes, wide)]
             ctx.save_for_backward(*slopes)
         return out
 
     @staticmethod
     def backward(ctx, grad):
         slope_x, slope_y = ctx.saved_tensors
-        return None, torch.stack(((grad * slope_x).sum(1), (grad * slope_y).sum(1)), 1), None
+        flow_grad = torch.stack(((grad * slope_x).sum(1), (grad * slope_y).sum(1)), 1)
+        return None, flow_grad, None, None
 
 
-def warp_catmull_rom(image, flow):
+def warp_catmull_rom(image, flow, blurred=None):
     """Backward-warp frames in [0, 1] by `flow` (pixels) with Catmull-Rom sampling and border padding. The result is
     clipped to [0, 1], as in the fused inference kernel. `grid_sample` only offers the a = -0.75 cubic. Differentiable
-    in the flow only."""
-    return _CubicWarp.apply(image, flow, _catmull_rom_sample)
+    in the flow only; `blurred` (the frame after `gaussian_blur`) widens that gradient and leaves the result alone."""
+    return _CubicWarp.apply(image, flow, _catmull_rom_sample, blurred)
 
 
 # Interpolating with the cubic B-spline takes the frame's B-spline coefficients: the frame filtered along each axis with the
@@ -116,19 +123,32 @@ BSPLINE9_TAPS = [(3**0.5 - 2) ** abs(k) for k in range(-4, 5)]
 BSPLINE9_TAPS = [tap / sum(BSPLINE9_TAPS) for tap in BSPLINE9_TAPS]
 
 
+def _filter_rows_and_columns(image, taps):
+    """Frames [B, C, H, W] filtered along both axes, replicated borders. A sum instead of a convolution, which would run in TF32
+    where the hardware has it."""
+    h, w = image.shape[-2:]
+    r = len(taps) // 2
+    x = F.pad(image, (r, r, 0, 0), mode='replicate')
+    x = sum(tap * x[..., k : k + w] for k, tap in enumerate(taps))
+    x = F.pad(x, (0, 0, r, r), mode='replicate')
+    return sum(tap * x[..., k : k + h, :] for k, tap in enumerate(taps))
+
+
 @torch.compile
 def bspline9_coefficients(image):
-    """Coefficients of frames [B, C, H, W] for `warp_bspline`, replicated borders. A sum instead of a convolution, which
-    would run in TF32 where the hardware has it."""
-    h, w = image.shape[-2:]
-    r = len(BSPLINE9_TAPS) // 2
-    x = F.pad(image, (r, r, 0, 0), mode='replicate')
-    x = sum(tap * x[..., k : k + w] for k, tap in enumerate(BSPLINE9_TAPS))
-    x = F.pad(x, (0, 0, r, r), mode='replicate')
-    return sum(tap * x[..., k : k + h, :] for k, tap in enumerate(BSPLINE9_TAPS))
+    """Coefficients of frames [B, C, H, W] for `warp_bspline`."""
+    return _filter_rows_and_columns(image, BSPLINE9_TAPS)
 
 
-def warp_bspline(coefficients, flow):
+@torch.compile
+def gaussian_blur(image, sigma):
+    """Frames blurred with a Gaussian of `sigma` pixels, cut at 3 sigma."""
+    r = math.ceil(3 * sigma)
+    taps = [math.exp(-(k * k) / (2 * sigma * sigma)) for k in range(-r, r + 1)]
+    return _filter_rows_and_columns(image, [tap / sum(taps) for tap in taps])
+
+
+def warp_bspline(coefficients, flow, blurred=None):
     """`warp_catmull_rom` with cubic B-spline interpolation of the frames that `coefficients` were computed from. Only the
     sampled result is clipped to [0, 1]; the coefficients exceed that range."""
-    return _CubicWarp.apply(coefficients, flow, _bspline_sample)
+    return _CubicWarp.apply(coefficients, flow, _bspline_sample, blurred)

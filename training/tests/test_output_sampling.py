@@ -10,7 +10,13 @@ import torch.nn.functional as F
 import model.flownet
 from model.factory import build_flownet
 from model.recipe import load_recipe
-from model.warplayer import bspline9_coefficients, warp, warp_bspline, warp_catmull_rom
+from model.warplayer import (
+    bspline9_coefficients,
+    gaussian_blur,
+    warp,
+    warp_bspline,
+    warp_catmull_rom,
+)
 
 CONFIGS = Path(__file__).resolve().parents[1] / 'configs'
 CONTROL = CONFIGS / 'recipe_v4.25.lite.luma_input.toml'
@@ -18,8 +24,8 @@ BSPLINE9 = CONFIGS / 'recipe_v4.25.lite.luma_input.bspline9.toml'
 SCALE = (8, 4, 4, 2, 1)
 
 
-def warp_bspline9(image, flow):
-    return warp_bspline(bspline9_coefficients(image), flow)
+def warp_bspline9(image, flow, blurred=None):
+    return warp_bspline(bspline9_coefficients(image), flow, blurred)
 
 
 WARPS = {'catmull_rom': warp_catmull_rom, 'bspline9': warp_bspline9}
@@ -170,6 +176,39 @@ def test_bspline9_changes_only_the_blended_frames():
     assert all(torch.equal(f, g) for f, g in zip(p.flow_list, q.flow_list))
     assert torch.equal(p.mask, q.mask)
     assert not any(torch.allclose(f, g) for f, g in zip(p.merged, q.merged))
+
+
+@pytest.mark.parametrize('kernel', WARPS)
+def test_blurred_frame_widens_only_the_flow_gradient(kernel):
+    """A step edge 8 px away: no own derivative (the prefilter and the kernel read 6 px), the blurred frame's points to the edge."""
+    edge = (torch.arange(32.0) >= 16).float().expand(1, 3, 24, 32)
+    blurred = gaussian_blur(edge, 3.0)
+    flow = torch.zeros(1, 2, 24, 32, requires_grad=True)
+
+    def slope(out):
+        return torch.autograd.grad(out[..., 8].sum(), flow)[0][:, 0, :, 8]
+
+    own, wide = WARPS[kernel](edge, flow), WARPS[kernel](edge, flow, blurred)
+    assert torch.equal(own, wide)
+    assert slope(own).abs().max() < 1e-6
+    widened = slope(wide)
+    assert (widened > 5e-3).all()
+    torch.testing.assert_close(widened, slope(warp_catmull_rom(blurred, flow)) / 2)
+
+
+def test_flow_gradient_blur_is_for_training_only():
+    """Same outputs, other gradients; without gradients no frame is blurred."""
+    a, b = small(BSPLINE9), small(BSPLINE9, flow_gradient_blur=2.0)
+    x = torch.rand(1, 9, 32, 64)
+    grads = []
+    for net in (a, b):
+        out = net(x, torch.full((1, 1, 1, 1), 0.5), scale=SCALE)
+        sum((m - x[:, 6:]).abs().mean() for m in out.merged).backward()
+        grads.append(net.block4.lastconv[0].weight.grad)
+    assert torch.isfinite(grads[1]).all() and not torch.allclose(*grads)
+    with torch.no_grad():
+        p, q = a(x[:, :6], scale=SCALE), b(x[:, :6], scale=SCALE)
+        assert torch.equal(p.merged[-1], q.merged[-1]) and b.output_source(x[:, :3])[1] is None
 
 
 @pytest.mark.parametrize(

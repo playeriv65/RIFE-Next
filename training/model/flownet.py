@@ -10,7 +10,13 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from model.warplayer import bspline9_coefficients, warp, warp_bspline, warp_catmull_rom
+from model.warplayer import (
+    bspline9_coefficients,
+    gaussian_blur,
+    warp,
+    warp_bspline,
+    warp_catmull_rom,
+)
 
 
 def conv(in_planes, out_planes, kernel_size=3, stride=1, padding=1, dilation=1):
@@ -325,6 +331,7 @@ class FlowNetCascade(nn.Module):
         area_downsample=False,
         output_kernel='catmull_rom',
         output_samples=(1, 1, 1, 1, 1),
+        flow_gradient_blur=0,
     ):
         """`area_downsample`: every block input is downsampled by area averaging (`area_resize`) instead of bilinear point
         samples: in `full` the block's whole input at 1/scale, in `level_res` the images and Encoder features of each
@@ -337,7 +344,10 @@ class FlowNetCascade(nn.Module):
         `bspline9`, the cubic B-spline with a 9-tap prefilter. The weights do not tell which one they were trained with.
         The warps a block reads are bilinear.
         `output_samples`: per block, how many positions of each input frame its blended frame reads (`blend_samples`). The teachers and
-        the warps of the next block keep one."""
+        the warps of the next block keep one.
+        `flow_gradient_blur`: training only. The flow gradient of every blended frame is the mean of the sampled frame's own derivative and
+        that of the frame blurred with this Gaussian sigma (pixels), which still points to the match when the flow is off by more than
+        the kernel's two pixels (Jiang et al., ICCV 2019); 0 = its own only."""
         super().__init__()
         if cascade not in ('full', 'level_res'):
             raise ValueError(f'unknown cascade {cascade!r}')
@@ -354,6 +364,7 @@ class FlowNetCascade(nn.Module):
         self.residual_mask = residual_mask
         self.area_downsample = area_downsample
         self.output_kernel = output_kernel
+        self.flow_gradient_blur = flow_gradient_blur
         self.luma_input = luma_input
         self.image_channels = 1 if luma_input else 3
         pair = 2 * self.image_channels
@@ -413,14 +424,19 @@ class FlowNetCascade(nn.Module):
         return area_resize(source, size) if self.area_downsample else self.resize(source, size)
 
     def output_source(self, img):
-        """A frame as `output_warp` reads it, prepared once per frame."""
-        return bspline9_coefficients(img) if self.output_kernel == 'bspline9' else img
+        """A frame as `output_warp` reads it, prepared once per frame: what it samples and, while training with
+        `flow_gradient_blur`, the blurred frame."""
+        blurred = None
+        if self.flow_gradient_blur and torch.is_grad_enabled():
+            blurred = gaussian_blur(img, self.flow_gradient_blur)
+        return bspline9_coefficients(img) if self.output_kernel == 'bspline9' else img, blurred
 
     def output_warp(self, source, flow):
         """A frame sampled for the blended output (`output_kernel`)."""
+        sampled, blurred = source
         if self.output_kernel == 'bspline9':
-            return warp_bspline(source, flow)
-        return warp_catmull_rom(source, flow)
+            return warp_bspline(sampled, flow, blurred)
+        return warp_catmull_rom(sampled, flow, blurred)
 
     def blend_samples(self, source0, source1, warped, flow, mask, maps, scale):
         """Output frame from several samples per frame: `warped` = the two frames at `flow` with logits `mask` and 0, and for every
