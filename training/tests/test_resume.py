@@ -15,13 +15,10 @@ from train import validation_generator
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TRAIN_SCRIPT = os.path.join(ROOT, 'train.py')
-# (recipe, crop = val size): the full 4.25 graph on 64 px crops, a light candidate with the 4.25.lite pyramid
-# (largest scale 32) on 128 px crops, a low-resolution candidate with a random number of shared coarse levels per step
-# (DDP with find_unused_parameters)
+# (recipe, crop = val size): the full 4.25 graph on 64 px crops, E1 with the 4.25.lite pyramid (largest scale 32) on 128 px crops
 CASES = [
     ('recipe_v4.25.toml', 64),
-    ('recipe_light_e3.toml', 128),
-    ('recipe_lowres_q8_ms_cvx.toml', 128),
+    ('recipe_v4.25.lite.luma_input.depth4_dil1232.toml', 128),
 ]
 
 

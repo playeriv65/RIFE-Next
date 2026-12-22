@@ -211,22 +211,19 @@ def test_flow_gradient_blur_is_for_training_only():
         assert torch.equal(p.merged[-1], q.merged[-1]) and b.output_source(x[:, :3])[1] is None
 
 
+def test_unknown_output_kernel_is_rejected():
+    recipe = load_recipe(CONTROL)
+    recipe['arch']['output_kernel'] = 'bilinear'
+    with pytest.raises(ValueError, match='unknown output_kernel'):
+        build_flownet(recipe)
+
+
 @pytest.mark.parametrize(
-    ('path', 'arch', 'message'),
-    [
-        (CONTROL, {'output_sampling': 'bilinear'}, 'output_sampling'),
-        (CONTROL, {'output_kernel': 'bilinear'}, 'unknown output_kernel'),
-        (CONFIGS / 'recipe_light_e3.toml', {'output_kernel': 'bspline9'}, 'output_kernel requires'),
-        (CONFIGS / 'recipe_lowres_q4_bil.toml', {'output_kernel': 'bspline9'}, 'output_kernel req'),
-        (
-            CONFIGS / 'recipe_v4.25.lite.luma_input.feature_pyramid.toml',
-            {'output_kernel': 'bspline9'},
-            'output_kernel requires',
-        ),
-    ],
+    'option', [{'output_sampling': 'bilinear'}, {'candidate': 'q4_bil'}, {'residual_mask': False}]
 )
-def test_unsupported_output_options_are_rejected(path, arch, message):
-    recipe = load_recipe(path)
-    recipe['arch'].update(arch)
-    with pytest.raises(ValueError, match=message):
+def test_unknown_arch_keys_are_errors(option):
+    """Removed options and architectures are never read as the network without them."""
+    recipe = load_recipe(CONTROL)
+    recipe['arch'].update(option)
+    with pytest.raises(TypeError, match=next(iter(option))):
         build_flownet(recipe)

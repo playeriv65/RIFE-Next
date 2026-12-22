@@ -216,11 +216,6 @@ class Trainer:
                 return scale
         return cfg['default']
 
-    def draw_extra(self):
-        """Number of shared coarse levels of this step (`[arch] train_extra`, uniform), from the global NumPy RNG."""
-        choices = self.recipe['arch']['train_extra']
-        return int(choices[np.random.randint(len(choices))])
-
     def update(self, imgs, gt, timestep, learning_rate, cons_scale=1.0):
         """One optimiser step on a batch (imgs = cat(img0, img1), timestep shape [B,1,1,1])."""
         for param_group in self.optimizer.param_groups:
@@ -230,9 +225,8 @@ class Trainer:
         use_pred_time = bool(
             np.random.uniform(0, 1) < self.recipe['student_scale']['pred_time_prob']
         )
-        extra = {'n_extra': self.draw_extra()} if 'train_extra' in self.recipe['arch'] else {}
         out = self.wrapped_student(
-            torch.cat((imgs, gt), 1), timestep, scale=scale, use_pred_time=use_pred_time, **extra
+            torch.cat((imgs, gt), 1), timestep, scale=scale, use_pred_time=use_pred_time
         )
         losses = self.train_losses(out, gt, cons_scale)
         self.optimizer.zero_grad()
@@ -271,14 +265,8 @@ class Trainer:
         return dict(zip(('grad_norm_max', 'flow_abs_max', 'skipped_window'), values))
 
     @torch.no_grad()
-    def evaluate_batch(self, imgs, gt, timestep, scale=None):
-        """Held-out pass of the EMA flow network (the released weights): fixed pyramid, true
-        timestep, same loss terms as training. Returns (student prediction, teacher prediction, losses)."""
-        out, losses = self.evaluation_output(imgs, gt, timestep, scale)
-        return out.merged[-1], out.teacher_merged[0], losses
-
-    @torch.no_grad()
     def evaluation_output(self, imgs, gt, timestep, scale=None):
+        """Held-out pass of the EMA flow network (the released weights): fixed pyramid, true timestep, same loss terms as training."""
         self.ema_flownet.eval()
         scale = self.recipe['student_scale']['default'] if scale is None else scale
         out = self.ema_flownet(torch.cat((imgs, gt), 1), timestep, scale=scale, use_pred_time=False)

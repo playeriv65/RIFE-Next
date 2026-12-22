@@ -213,10 +213,10 @@ EPE_EPS = (
 )
 
 
-def make_caltime(feat_channels):
+def make_caltime():
     """Time predictor: cat(img0, img1, gt, f0, f1) at full resolution -> one scalar per sample."""
     return nn.Sequential(
-        nn.Conv2d(9 + 2 * feat_channels, 32, 3, 2, 1),
+        nn.Conv2d(9 + 2 * 4, 32, 3, 2, 1),
         nn.LeakyReLU(0.2, True),
         nn.Conv2d(32, 64, 3, 2, 1),
         nn.LeakyReLU(0.2, True),
@@ -229,10 +229,9 @@ def make_caltime(feat_channels):
     )
 
 
-def teacher_in_planes(feat_channels):
-    """Input channels of the gt-guided teacher block: warped img0 / img1 / gt (9), two warped feature
-    maps, timestep, mask, 8 feat, and the 4 flow channels the block concatenates itself."""
-    return 23 + 2 * feat_channels
+# Input channels of the gt-guided teacher block: warped img0 / img1 / gt, two warped feature maps, timestep, mask, 8 feat, and the 4 flow
+# channels the block concatenates itself.
+TEACHER_IN_PLANES = 9 + 2 * 4 + 1 + 1 + 8 + 4
 
 
 def timestep_maps(x, timestep):
@@ -262,11 +261,10 @@ def finish_cascade(
     warped,
     warped_feats,
     last_feat,
-    blended=None,
+    blended,
 ):
-    """Everything after the student blocks (author's Flownet.py), shared by the full graph and the
-    light candidates: confidence-weighted teacher, gt-guided teacher block, per-block blended frames,
-    flow consistency and time predictor losses.
+    """Everything after the student blocks (author's Flownet.py): confidence-weighted teacher, gt-guided teacher block, per-block
+    blended frames, flow consistency and time predictor losses.
 
     `flow_list[i]` = accumulated flow after block i, `mask_list[i]` its mask logits, `feat_list[i]`
     its first feat channel, all at full resolution; `warped[i]` = (img0, img1) sampled for the output
@@ -329,7 +327,7 @@ def finish_cascade(
         target2 = flow_teacher2.detach().clamp(-extent, extent)
     for i in range(n):
         mask_out.append(torch.sigmoid(mask_list[i]))
-        if blended is None or blended[i] is None:
+        if blended[i] is None:
             merged.append(warped[i][0] * mask_out[i] + warped[i][1] * (1 - mask_out[i]))
         else:
             merged.append(blended[i])
@@ -370,7 +368,6 @@ class FlowNetCascade(nn.Module):
         teacher_width=64,
         cons_weight=0.005,
         cascade='full',
-        residual_mask=False,
         luma_input=False,
         depths=(8, 8, 8, 8, 8),
         dilations=None,
@@ -416,7 +413,6 @@ class FlowNetCascade(nn.Module):
             )
         self.cons_weight = cons_weight
         self.cascade = cascade
-        self.residual_mask = residual_mask
         self.area_downsample = area_downsample
         self.output_kernel = output_kernel
         self.flow_gradient_blur = flow_gradient_blur
@@ -462,12 +458,9 @@ class FlowNetCascade(nn.Module):
             output_stride=block4_output_stride,
             stem_channels=pair if block4_image_stem else None,
         )
-        self.encode = self.make_encoder()
-        self.teacher = IFBlock(teacher_in_planes(4), c=teacher_width)
-        self.caltime = make_caltime(4)
-
-    def make_encoder(self):
-        return Encoder(self.luma_input, self.feature_stride)
+        self.encode = Encoder(luma_input, feature_stride)
+        self.teacher = IFBlock(TEACHER_IN_PLANES, c=teacher_width)
+        self.caltime = make_caltime()
 
     def full_features(self, encoded):
         """Full-resolution feature map [B, 4, H, W] of an `encode` output (time predictor, teacher, first block)."""
@@ -479,11 +472,11 @@ class FlowNetCascade(nn.Module):
         """An `encode` output sampled at full resolution, moved by `flow`."""
         return (warp if self.feature_stride == 1 else warp_half_resolution)(encoded, flow)
 
-    def level_source(self, img, encoded):
+    def level_source(self, img, features):
         """What a frame contributes to `level_res`, prepared once per frame: block image and features."""
-        return torch.cat((self.block_image(img), encoded), 1)
+        return torch.cat((self.block_image(img), features), 1)
 
-    def level_input(self, source, scale, size):
+    def level_input(self, source, size):
         """A frame's block image and features [B, c + 4, h, w] for a block at 1/scale: resized full-resolution maps."""
         return area_resize(source, size) if self.area_downsample else self.resize(source, size)
 
@@ -527,7 +520,7 @@ class FlowNetCascade(nn.Module):
         return F.interpolate(x, size=size, mode='bilinear', align_corners=False)
 
     def level_res(self, blocks, scale, img0, img1, f0, f1, timestep):
-        """Keep the refinement state on the current grid, with flow in full-frame pixels. `f0`, `f1` are `encode` outputs."""
+        """Keep the refinement state on the current grid, with flow in full-frame pixels."""
         h, w = img0.shape[-2:]
         c = self.image_channels
         source0, source1 = self.level_source(img0, f0), self.level_source(img1, f1)
@@ -535,7 +528,7 @@ class FlowNetCascade(nn.Module):
         state = None
         for block, s in zip(blocks, scale):
             size = (h // s, w // s)
-            a, b = self.level_input(source0, s, size), self.level_input(source1, s, size)
+            a, b = self.level_input(source0, size), self.level_input(source1, size)
             t = self.resize(timestep, size)
             if state is None:
                 raw = block.decode(torch.cat((a[:, :c], b[:, :c], a[:, c:], b[:, c:], t), 1))
@@ -551,12 +544,9 @@ class FlowNetCascade(nn.Module):
                 )
                 raw = block.decode(inputs)
                 flow = flow + raw[:, :4] * s
-            mask = raw[:, 4:5]
-            if self.residual_mask and state is not None:
-                mask = state[:, 4:5] + mask
-            state = torch.cat((flow, mask, raw[:, 5:]), 1)
+            state = torch.cat((flow, raw[:, 4:]), 1)
             flows.append(flow)
-            masks.append(mask)
+            masks.append(raw[:, 4:5])
             feats.append(raw[:, 5:])
         return flows, masks, feats
 
@@ -568,8 +558,7 @@ class FlowNetCascade(nn.Module):
         predictor's output instead of `timestep` to the student blocks."""
         img0 = x[:, :3]
         img1 = x[:, 3:6]
-        encoded0 = self.encode(img0)
-        encoded1 = self.encode(img1)
+        encoded0, encoded1 = self.encode(img0), self.encode(img1)
         f0, f1 = self.full_features(encoded0), self.full_features(encoded1)
         source0, source1 = self.output_source(img0), self.output_source(img1)
 
@@ -595,9 +584,7 @@ class FlowNetCascade(nn.Module):
                 raise ValueError('max_blocks must select 1..5 student blocks in inference')
             stu = stu[:max_blocks]
         if self.cascade == 'level_res':
-            flows, masks, feats = self.level_res(
-                stu, scale, img0, img1, encoded0, encoded1, timestep
-            )
+            flows, masks, feats = self.level_res(stu, scale, img0, img1, f0, f1, timestep)
             size = img0.shape[-2:]
             # Full-size renders are loss outputs, never inputs to a subsequent student block.
             flow_list = [self.resize(f, size) for f in flows]
@@ -612,7 +599,7 @@ class FlowNetCascade(nn.Module):
             warped_f0, warped_f1 = warp(f0, flow[:, :2]), warp(f1, flow[:, 2:])
         for i, block in enumerate(stu if self.cascade == 'full' else ()):
             if flow is not None:
-                flow_d, mask_out, feat = block(
+                flow_d, mask, feat = block(
                     torch.cat(
                         (
                             self.block_image(warped_img0),
@@ -630,7 +617,6 @@ class FlowNetCascade(nn.Module):
                     area=self.area_downsample,
                 )
                 flow = flow + flow_d
-                mask = mask + mask_out if self.residual_mask else mask_out
             else:
                 flow, mask, feat = block(
                     torch.cat(

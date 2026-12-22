@@ -13,7 +13,7 @@ import tomllib
 
 import numpy as np
 import torch
-from accelerate import Accelerator, DistributedDataParallelKwargs
+from accelerate import Accelerator
 from torch.utils.data import DataLoader, Subset
 from torch.utils.tensorboard import SummaryWriter
 
@@ -283,8 +283,6 @@ def launch_proxy(epoch, step, previous):
         str(args.proxy_gpu),
         '--meta',
         json.dumps({'epoch': epoch, 'step': step}),
-        '--recipe',
-        args.recipe,
     ]
     if args.proxy_numa is not None:
         cmd += ['--numa', str(args.proxy_numa)]
@@ -919,8 +917,7 @@ if __name__ == '__main__':
     )
     # Accelerate reads the torchrun rank layout and creates the process group.
     # A network whose shared level count varies per step leaves a parameter unused in some steps (DDP needs the search).
-    ddp = DistributedDataParallelKwargs(**recipe.get('ddp', {}))
-    accelerator = Accelerator(kwargs_handlers=[ddp])
+    accelerator = Accelerator()
     if accelerator.num_processes != int(os.environ.get('WORLD_SIZE', '1')):
         raise SystemExit(
             f'Accelerate sees {accelerator.num_processes} processes, torchrun started '

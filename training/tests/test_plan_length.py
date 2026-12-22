@@ -22,7 +22,7 @@ def test_steps_fix_total_and_derive_epochs(steps, step_per_epoch, epochs):
 
 def test_schedule_is_a_function_of_total_steps_only():
     """A config without `steps` and one whose `steps` equals epoch x steps/epoch share every LR."""
-    recipe = load_recipe('configs/recipe_lowres_q8_bil.toml')
+    recipe = load_recipe('configs/recipe_v4.25.lite.toml')
     total = plan_length(70, None, 3234)[1]
     assert plan_length(150, total, 4387)[1] == total
     assert learning_rate(recipe, 0, total) == recipe['optim']['lr_floor']
