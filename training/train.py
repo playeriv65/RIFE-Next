@@ -42,14 +42,15 @@ SCHEDULE_KEYS = frozenset({'epoch_total', 'steps', 'extend_from_epoch', 'lr_shap
 
 
 # Differences `--init_from_allow` can admit: the loss recipe (`loss`), the architecture options (`arch`; the weights are
-# still loaded with strict keys and shapes) and the parallel layout.
-BRANCH_ALLOW = ('loss', 'arch', 'world_size', 'batch_size')
+# still loaded with strict keys and shapes), the training pyramids (`student_scale`) and the parallel layout.
+RECIPE_ALLOW = ('loss', 'arch', 'student_scale')
+BRANCH_ALLOW = (*RECIPE_ALLOW, 'world_size', 'batch_size')
 
 
 def without_allowed(config, allow):
     config = dict(config)
     for key in allow:
-        if key in ('loss', 'arch'):
+        if key in RECIPE_ALLOW:
             config['recipe'] = {k: v for k, v in config['recipe'].items() if k != key}
         else:
             config.pop(key, None)
@@ -823,7 +824,7 @@ def parse_args():
         default=[],
         choices=BRANCH_ALLOW,
         help="differences from the --init_from run that are admitted: 'loss' (recipe [loss] table), "
-        "'arch' (recipe [arch] table; weights still load strictly), 'world_size' and 'batch_size' (the optimiser and EMA state do not depend on them)",
+        "'arch' (recipe [arch] table; weights still load strictly), 'student_scale' (recipe [student_scale] table), 'world_size' and 'batch_size' (the optimiser and EMA state do not depend on them)",
     )
     parser.add_argument(
         '--lr_shape',
