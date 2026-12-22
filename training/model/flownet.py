@@ -4,12 +4,14 @@ Ported from the author's training repo (RIFE4.25/Flownet.py). The inference grap
 IFNet_HDv3; `widths` selects the variant (4.25: last block 32, 4.25.lite: last block 24).
 """
 
+from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+from model.flow_correction import FlowCorrection
 from model.warplayer import (
     bspline9_coefficients,
     gaussian_blur,
@@ -234,6 +236,19 @@ def make_caltime():
 TEACHER_IN_PLANES = 9 + 2 * 4 + 1 + 1 + 8 + 4
 
 
+class FrameMaps(NamedTuple):
+    """What `finish_cascade` needs when the output frames are not simply the frames at the network's own flows: the network saw a
+    reduced picture of the frames, or its flows are corrected before the output."""
+
+    flows: list  # per block, the network's flow for the frame's grid, in its pixels
+    masks: list  # per block, the blend weight (sigmoid) on the frame's grid
+    teacher_images: (
+        torch.Tensor | None
+    )  # with gt: both images at the last flow and gt, as the network's picture has them
+    enlarge_flow: Callable  # from the network's picture to the frame
+    enlarge: Callable  # the same for other maps
+
+
 def timestep_maps(x, timestep):
     """Timestep as a map [B, 1, H, W]: a float is constant, a tensor [B, 1, 1, 1] is per sample."""
     if not torch.is_tensor(timestep):
@@ -262,6 +277,7 @@ def finish_cascade(
     warped_feats,
     last_feat,
     blended,
+    frame=None,
 ):
     """Everything after the student blocks (author's Flownet.py): confidence-weighted teacher, gt-guided teacher block, per-block
     blended frames, flow consistency and time predictor losses.
@@ -272,8 +288,12 @@ def finish_cascade(
     reads them (the frames themselves, or their B-spline coefficients); `warped_feats` = (f0, f1) warped by the last flow at
     full resolution; `last_feat` = the last block's 8 feat channels; `blended[i]` replaces the blend of `warped[i]` as block i's output
     frame unless it is None. Without gt (inference, `gt.shape[1] == 0`) only the blended frames form.
+    With `frame` (`FrameMaps`) the network's maps belong to its picture, everything that is sampled or compared (`gt`, `warped`, the
+    sources) to the frame.
     """
     has_gt = gt.shape[1] == 3
+    same = lambda maps: maps
+    enlarge_flow, enlarge = (same, same) if frame is None else (frame.enlarge_flow, frame.enlarge)
     n = len(flow_list)
     flow_list_teacher = []
     teacher_list = []
@@ -282,16 +302,17 @@ def finish_cascade(
     if has_gt:
         flow = flow_list[-1]
         mask = mask_list[-1]
-        warped_img0, warped_img1 = warped[-1]
+        teacher_images = (*warped[-1], gt) if frame is None else (frame.teacher_images,)
         warped_f0, warped_f1 = warped_feats
         flow_teacher = 0
         mask_teacher = 0
         for i in range(n):
             flow_teacher += conf[:, i : i + 1] * flow_list[i]
             mask_teacher += conf[:, i : i + 1] * mask_list[i]
+        flow_teacher = enlarge_flow(flow_teacher)
         warped_img0_teacher = warp_fn(source0, flow_teacher[:, :2])
         warped_img1_teacher = warp_fn(source1, flow_teacher[:, 2:4])
-        mask_teacher = torch.sigmoid(mask_teacher)
+        mask_teacher = enlarge(torch.sigmoid(mask_teacher))
         merged_teacher = warped_img0_teacher * mask_teacher + warped_img1_teacher * (
             1 - mask_teacher
         )
@@ -299,14 +320,12 @@ def finish_cascade(
 
         # Second teacher: refines the student's last flow with access to gt.
         flow_d, mask_teacher2, _ = teacher(
-            torch.cat(
-                (warped_img0, warped_img1, gt, warped_f0, warped_f1, timestep, mask, last_feat), 1
-            ),
+            torch.cat((*teacher_images, warped_f0, warped_f1, timestep, mask, last_feat), 1),
             flow,
             scale=2,
         )
-        flow_teacher2 = flow + flow_d
-        mask_teacher2 = torch.sigmoid(mask_teacher2)
+        flow_teacher2 = enlarge_flow(flow + flow_d)
+        mask_teacher2 = enlarge(torch.sigmoid(mask_teacher2))
         warped_img0_teacher = warp_fn(source0, flow_teacher2[:, :2])
         warped_img1_teacher = warp_fn(source1, flow_teacher2[:, 2:4])
         merged_teacher2 = warped_img0_teacher * mask_teacher2 + warped_img1_teacher * (
@@ -315,6 +334,8 @@ def finish_cascade(
         teacher_list.append(merged_teacher)
         teacher_list.append(merged_teacher2)
 
+    if frame is not None:
+        flow_list = frame.flows
     merged = []
     mask_out = []
     loss_cons = 0
@@ -326,7 +347,7 @@ def finish_cascade(
         target1 = flow_teacher.detach().clamp(-extent, extent)
         target2 = flow_teacher2.detach().clamp(-extent, extent)
     for i in range(n):
-        mask_out.append(torch.sigmoid(mask_list[i]))
+        mask_out.append(torch.sigmoid(mask_list[i]) if frame is None else frame.masks[i])
         if blended[i] is None:
             merged.append(warped[i][0] * mask_out[i] + warped[i][1] * (1 - mask_out[i]))
         else:
@@ -378,6 +399,7 @@ class FlowNetCascade(nn.Module):
         block4_output_stride=1,
         block4_image_stem=False,
         feature_stride=1,
+        output_correction=False,
     ):
         """`area_downsample`: every block input is downsampled by area averaging (`area_resize`) instead of bilinear point
         samples: in `full` the block's whole input at 1/scale, in `level_res` the images and Encoder features of each
@@ -396,7 +418,9 @@ class FlowNetCascade(nn.Module):
         the kernel's two pixels (Jiang et al., ICCV 2019); 0 = its own only.
         `block4_output_stride`: 4 = block 4 still reads full-resolution inputs but predicts flow and mask on the 1/4 grid of its layers.
         `block4_image_stem`: of block 4's inputs only the warped images enter at full resolution (`ImageStem`).
-        `feature_stride`: 2 = the Encoder's features have half the resolution of the frame; warps sample that map."""
+        `feature_stride`: 2 = the Encoder's features have half the resolution of the frame; warps sample that map.
+        `output_correction`: the output frames of blocks 2, 3 and 4 are sampled at flows that `FlowCorrection` has aligned on the two frames;
+        the next block and the teachers get the network's own flow."""
         super().__init__()
         if cascade not in ('full', 'level_res'):
             raise ValueError(f'unknown cascade {cascade!r}')
@@ -407,9 +431,14 @@ class FlowNetCascade(nn.Module):
         if len(output_samples) != 5 or min(output_samples) < 1:
             raise ValueError(f'output_samples needs five positive numbers, not {output_samples}')
         special = (max(output_samples), block4_output_stride, block4_image_stem, feature_stride)
-        if cascade != 'full' and special != (1, 1, False, 1):
+        if cascade != 'full' and (special != (1, 1, False, 1) or output_correction):
             raise ValueError(
-                'output_samples > 1, block4_output_stride, block4_image_stem and feature_stride require the full cascade'
+                'output_samples > 1, block4_output_stride, block4_image_stem, feature_stride and output_correction require '
+                'the full cascade'
+            )
+        if output_correction and max(output_samples) > 1:
+            raise ValueError(
+                'output_correction corrects one sample per frame, not output_samples > 1'
             )
         self.cons_weight = cons_weight
         self.cascade = cascade
@@ -417,6 +446,8 @@ class FlowNetCascade(nn.Module):
         self.output_kernel = output_kernel
         self.flow_gradient_blur = flow_gradient_blur
         self.feature_stride = feature_stride
+        self.output_correction = output_correction
+        self.output_samples = output_samples
         self.luma_input = luma_input
         self.image_channels = 1 if luma_input else 3
         pair = 2 * self.image_channels
@@ -550,12 +581,58 @@ class FlowNetCascade(nn.Module):
             feats.append(raw[:, 5:])
         return flows, masks, feats
 
+    def frame_maps(self, frames, x, timestep, flow_list, mask_list, sources):
+        """(`FrameMaps`, per block both `frames` sampled for the output). `x`: the network's picture of `frames`, `sources` its images as
+        `output_warp` reads them."""
+        size, picture = frames.shape[-2:], x.shape[-2:]
+        enlarge = lambda m: self.resize(m, size)
+        ratio = x.new_tensor([size[1] / picture[1], size[0] / picture[0]] * 2).view(1, 4, 1, 1)
+
+        def enlarge_flow(flow):
+            return flow if size == picture else enlarge(flow) * ratio
+
+        flows = [enlarge_flow(f) for f in flow_list]
+        masks = [enlarge(torch.sigmoid(m)) for m in mask_list]
+        img0, img1 = frames[:, :3], frames[:, 3:6]
+        at_output = list(flows)
+        if self.output_correction:
+            correct = FlowCorrection(luma(img0), luma(img1))
+            at_output[2:] = [correct(f, timestep[:, :, :1, :1]) for f in flows[2:]]
+        frame_sources = sources
+        if size != picture:
+            frame_sources = self.output_source(img0), self.output_source(img1)
+        warped = [
+            tuple(self.output_warp(s, f[:, c : c + 2]) for s, c in zip(frame_sources, (0, 2)))
+            for f in at_output
+        ]
+        teacher_images = None
+        if x.shape[1] == 9:
+            last = flow_list[-1]
+            images = [self.output_warp(s, last[:, c : c + 2]) for s, c in zip(sources, (0, 2))]
+            teacher_images = torch.cat((*images, x[:, 6:]), 1)
+        maps = FrameMaps(flows, masks, teacher_images, enlarge_flow, enlarge)
+        return maps, warped, frame_sources
+
     def forward(
-        self, x, timestep=0.5, scale=(16, 8, 4, 2, 1), use_pred_time=False, max_blocks=None
+        self,
+        x,
+        timestep=0.5,
+        scale=(16, 8, 4, 2, 1),
+        use_pred_time=False,
+        max_blocks=None,
+        picture=None,
     ):
         """x = cat(img0, img1[, gt]). With gt the teachers and time predictor run (training and
         held-out loss); without it this is the inference graph. `use_pred_time` feeds the time
-        predictor's output instead of `timestep` to the student blocks."""
+        predictor's output instead of `timestep` to the student blocks. `picture` = (h, w): the network sees the frames reduced to that
+        size; its flows and blend weights are enlarged bilinearly, the output is sampled from the frames and compared with their gt."""
+        frames = x
+        if picture is not None:
+            if self.cascade != 'full' or max(self.output_samples) > 1:
+                raise ValueError(
+                    'a reduced picture needs the full cascade and one sample per frame'
+                )
+            x = F.interpolate(x, size=picture, mode='bilinear', align_corners=False, antialias=True)
         img0 = x[:, :3]
         img1 = x[:, 3:6]
         encoded0, encoded1 = self.encode(img0), self.encode(img1)
@@ -575,6 +652,9 @@ class FlowNetCascade(nn.Module):
         feat_list = []
         warped = []
         blended = [None] * 5
+        separate = (
+            picture is not None or self.output_correction
+        )  # output frames follow after the blocks
         warped_img0 = img0
         warped_img1 = img1
         flow = mask = feat = warped_f0 = warped_f1 = None
@@ -634,6 +714,8 @@ class FlowNetCascade(nn.Module):
             warped_img1 = warp(img1, flow[:, 2:4])
             warped_f0 = self.feature_warp(encoded0, flow[:, :2])
             warped_f1 = self.feature_warp(encoded1, flow[:, 2:4])
+            if separate:
+                continue
             warped.append(
                 (self.output_warp(source0, flow[:, :2]), self.output_warp(source1, flow[:, 2:4]))
             )
@@ -641,6 +723,12 @@ class FlowNetCascade(nn.Module):
                 blended[i] = self.blend_samples(
                     source0, source1, warped[-1], flow, mask, sample_maps, scale[i]
                 )
+        frame = None
+        if separate:
+            frame, warped, (source0, source1) = self.frame_maps(
+                frames, x, timestep, flow_list, mask_list, (source0, source1)
+            )
+            gt = frames[:, 6:]
         return finish_cascade(
             self.teacher,
             self.cons_weight,
@@ -658,4 +746,5 @@ class FlowNetCascade(nn.Module):
             (warped_f0, warped_f1),
             feat,
             blended,
+            frame,
         )

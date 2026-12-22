@@ -144,17 +144,27 @@ class FrameDataset(Dataset):
             for im in imgs
         ]
 
-    def train_sample(self, index):
-        crop = self.defaults['crop']
+    def large_enough(self, index, crop):
+        """Whether a sequence holds `crop` x `crop` windows at its stored size."""
+        row = self.entries[index][1]
+        return min(row['h'], row['w']) >= crop
+
+    def train_sample(self, index, native_crop=None):
+        """`native_crop`: a window of that size from the frames as stored (no resize, no padding), only from sequences that hold it."""
+        crop = native_crop or self.defaults['crop']
         for attempt in range(len(self.entries)):
+            if native_crop and not self.large_enough(index, native_crop):
+                index = (index + 1) % len(self.entries)
+                continue
             ds_id, row = self.entries[index]
             policy = self.policies[ds_id]
             frames, timestep = self.choose_frames(policy, row['n'], True)
             imgs = [self.read_frame(ds_id, row, k) for k in frames]
-            imgs = self.resize(policy, imgs)
-            if imgs[0].shape[0] < policy['mirror_pad_below']:
-                imgs = self.stack_below(imgs, reverse_channels=attempt == 0)
-            imgs = self.mirror_to(imgs, crop, crop)
+            if native_crop is None:
+                imgs = self.resize(policy, imgs)
+                if imgs[0].shape[0] < policy['mirror_pad_below']:
+                    imgs = self.stack_below(imgs, reverse_channels=attempt == 0)
+                imgs = self.mirror_to(imgs, crop, crop)
             diff = np.abs(imgs[0].astype(np.int16) - imgs[2]).mean() / 255.0
             if diff >= policy['min_mean_diff']:
                 break
@@ -181,9 +191,12 @@ class FrameDataset(Dataset):
         return img0, gt, img1, timestep, [index, *frames]
 
     def __getitem__(self, index):
-        img0, gt, img1, timestep, sample = (
-            self.train_sample(index) if self.split == 'train' else self.val_sample(index)
-        )
+        """`index`: an entry, or (entry, native crop) for `train_sample`."""
+        if self.split == 'train':
+            index, native_crop = index if isinstance(index, tuple) else (index, None)
+            img0, gt, img1, timestep, sample = self.train_sample(index, native_crop)
+        else:
+            img0, gt, img1, timestep, sample = self.val_sample(index)
         img0, img1, gt = (torch.from_numpy(im.copy()).permute(2, 0, 1) for im in (img0, img1, gt))
         return (
             torch.cat((img0, img1, gt), 0),
@@ -225,17 +238,23 @@ class MixSampler(Sampler):
             size = (size + self.batch_size - 1) // self.batch_size * self.batch_size
         return size
 
-    def __iter__(self):
-        rng = np.random.default_rng((self.seed, self.epoch))
+    def draw(self, rng, keep=None):
+        """Entries of one epoch's mix in random order; `keep` limits it to these entries."""
         parts = []
         for d, w in enumerate(self.weights):
-            idx = np.flatnonzero(self.dataset_of == d)
+            idx = np.flatnonzero(
+                (self.dataset_of == d) if keep is None else (self.dataset_of == d) & keep
+            )
             extra = round(w * len(idx)) - int(w) * len(idx)
             parts.append(np.tile(idx, int(w)))
             if extra > 0:
                 parts.append(rng.choice(idx, size=extra, replace=False))
         order = np.concatenate(parts)
         rng.shuffle(order)
+        return order
+
+    def __iter__(self):
+        order = self.draw(np.random.default_rng((self.seed, self.epoch)))
         pad = len(self) * self.world_size - len(order)
         order = np.concatenate((order, order[:pad]))
         return iter(order[self.rank :: self.world_size].tolist())

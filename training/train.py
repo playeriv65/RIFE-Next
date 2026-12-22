@@ -43,7 +43,7 @@ SCHEDULE_KEYS = frozenset({'epoch_total', 'steps', 'extend_from_epoch', 'lr_shap
 
 # Differences `--init_from_allow` can admit: the loss recipe (`loss`), the architecture options (`arch`; the weights are
 # still loaded with strict keys and shapes), the training pyramids (`student_scale`) and the parallel layout.
-RECIPE_ALLOW = ('loss', 'arch', 'student_scale')
+RECIPE_ALLOW = ('loss', 'arch', 'student_scale', 'reduced_picture')
 BRANCH_ALLOW = (*RECIPE_ALLOW, 'world_size', 'batch_size')
 
 
@@ -422,7 +422,9 @@ def train(trainer, accelerator, recipe):
         args.seed,
         batch_size=args.batch_size if args.whole_batches else None,
     )
-    train_data = TrainingLoader(dataset, sampler, args.batch_size, args.num_workers)
+    train_data = TrainingLoader(
+        dataset, sampler, args.batch_size, args.num_workers, recipe.get('reduced_picture')
+    )
     step_per_epoch = len(train_data)
     epochs, total_steps = plan_length(args.epoch, args.steps, step_per_epoch)
     val_mix = parse_mix(args.val_datasets) if args.val_datasets else mix
@@ -561,6 +563,7 @@ def train(trainer, accelerator, recipe):
         if not 0 <= offset < step_per_epoch:
             raise ValueError(f'invalid offset {offset} for epoch {epoch}')
         pausing = False
+        pictures = train_data.pictures(epoch)
         for data in train_data.epoch(epoch, offset, loader_state):
             data_wait += time.time() - step_end
             imgs, gt, timestep = to_batch(data, accelerator.device)
@@ -569,7 +572,8 @@ def train(trainer, accelerator, recipe):
             gt = torch.cat((gt, gt.flip(-1)), 0)
             timestep = torch.cat((timestep, timestep.flip(-1)), 0)
             lr = scheduled_learning_rate(state.config, step, state.branch)
-            _, info = trainer.update(imgs, gt, timestep, lr, cons_scale(recipe, step))
+            picture = pictures[step - epoch * step_per_epoch]
+            _, info = trainer.update(imgs, gt, timestep, lr, cons_scale(recipe, step), picture)
             step += 1
             window_steps += 1
             if info['skipped'].item():
@@ -605,6 +609,7 @@ def train(trainer, accelerator, recipe):
                         'max_mem_gb': torch.cuda.max_memory_allocated() / 2**30
                         if torch.cuda.is_available()
                         else 0.0,
+                        **({'picture': picture} if 'reduced_picture' in recipe else {}),
                         **vals,
                         **window,
                         'skipped_total': state.skipped_total,
@@ -822,7 +827,7 @@ def parse_args():
         default=[],
         choices=BRANCH_ALLOW,
         help="differences from the --init_from run that are admitted: 'loss' (recipe [loss] table), "
-        "'arch' (recipe [arch] table; weights still load strictly), 'student_scale' (recipe [student_scale] table), 'world_size' and 'batch_size' (the optimiser and EMA state do not depend on them)",
+        "'arch' (recipe [arch] table; weights still load strictly), 'student_scale', 'reduced_picture' (recipe tables), 'world_size' and 'batch_size' (the optimiser and EMA state do not depend on them)",
     )
     parser.add_argument(
         '--lr_shape',

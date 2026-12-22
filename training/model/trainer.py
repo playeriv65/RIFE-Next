@@ -216,8 +216,9 @@ class Trainer:
                 return scale
         return cfg['default']
 
-    def update(self, imgs, gt, timestep, learning_rate, cons_scale=1.0):
-        """One optimiser step on a batch (imgs = cat(img0, img1), timestep shape [B,1,1,1])."""
+    def update(self, imgs, gt, timestep, learning_rate, cons_scale=1.0, picture=0):
+        """One optimiser step on a batch (imgs = cat(img0, img1), timestep shape [B,1,1,1]). `picture` > 0: the network sees the frames
+        reduced to `picture` x `picture`; all losses compare the frames."""
         for param_group in self.optimizer.param_groups:
             param_group['lr'] = learning_rate
         self.wrapped_student.train()
@@ -226,7 +227,11 @@ class Trainer:
             np.random.uniform(0, 1) < self.recipe['student_scale']['pred_time_prob']
         )
         out = self.wrapped_student(
-            torch.cat((imgs, gt), 1), timestep, scale=scale, use_pred_time=use_pred_time
+            torch.cat((imgs, gt), 1),
+            timestep,
+            scale=scale,
+            use_pred_time=use_pred_time,
+            picture=(picture, picture) if picture else None,
         )
         losses = self.train_losses(out, gt, cons_scale)
         self.optimizer.zero_grad()
