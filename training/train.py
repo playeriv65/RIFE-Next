@@ -1,6 +1,7 @@
 """Practical-RIFE v4.25 training on HF Accelerate (torchrun launch, DDP, step-level resume)."""
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -173,6 +174,11 @@ def save_checkpoint(accelerator, state, progress=None):
             shutil.rmtree(os.path.join(root, old))
         print(f'checkpoint {final} epoch={state.epoch} step={state.step}', flush=True)
     accelerator.wait_for_everyone()
+
+
+def file_hash(path):
+    with open(path, 'rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
 
 
 def archive_ema(epoch, step):
@@ -413,7 +419,9 @@ def train(trainer, accelerator, recipe):
     main = accelerator.is_main_process
     writer = SummaryWriter(os.path.join(args.log_dir, 'tensorboard')) if main else None
     mix = parse_mix(args.datasets)
-    dataset = FrameDataset(args.train_root, mix, 'train', args.dataset_policies)
+    dataset = FrameDataset(
+        args.train_root, mix, 'train', args.dataset_policies, sample_weights=args.sample_weights
+    )
     sampler = MixSampler(
         dataset,
         mix,
@@ -455,6 +463,7 @@ def train(trainer, accelerator, recipe):
         recipe=recipe,
         epoch_total=epochs,
         **({'steps': args.steps} if args.steps is not None else {}),
+        **({'sample_weights': file_hash(args.sample_weights)} if args.sample_weights else {}),
         batch_size=args.batch_size,
         world_size=accelerator.num_processes,
         step_per_epoch=step_per_epoch,
@@ -716,6 +725,12 @@ def parse_args():
     )
     parser.add_argument(
         '--datasets', default='vimeo_triplet', help='name[:weight],... (see dataset.py)'
+    )
+    parser.add_argument(
+        '--sample_weights',
+        help='JSON lines {"dataset", "seq", "weight"} with every training sequence: how often it is drawn relative to '
+        'the others of its dataset, 0 = never; the draws per dataset stay those of --datasets. Checkpoints '
+        'record the hash of the file (default: equally often)',
     )
     parser.add_argument(
         '--val_datasets',

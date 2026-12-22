@@ -9,6 +9,7 @@ network sees BGR in [0, 255] (scaled to [0, 1] on the GPU), as in the author's t
 """
 
 import json
+import math
 import os
 import random
 import tomllib
@@ -45,10 +46,30 @@ def read_index(root, name):
     return rows
 
 
-class FrameDataset(Dataset):
-    """`split='train'`: augmented crops; `split='val'`: deterministic centre crop of val_size."""
+def read_sample_weights(path, names, entries):
+    """Weight of every entry (dataset number, index row) from a JSON-lines file {"dataset", "seq", "weight"}: how often the sequence is
+    drawn relative to the others of its dataset, 0 = never. Lines of datasets outside `names` are ignored."""
+    weights = {}
+    with open(path) as f:
+        for row in map(json.loads, f):
+            key = row['dataset'], row['seq']
+            if key in weights:
+                raise ValueError(f'{path}: {key} listed twice')
+            if not (row['weight'] >= 0 and math.isfinite(row['weight'])):
+                raise ValueError(f'{path}: bad weight {row["weight"]} of {key}')
+            weights[key] = row['weight']
+    keys = [(names[ds_id], row['seq']) for ds_id, row in entries]
+    missing = [key for key in keys if key not in weights]
+    if missing:
+        raise ValueError(f'{path}: no weight for {len(missing)} of {len(keys)}: {missing[:3]}')
+    return np.array([weights[key] for key in keys], dtype=np.float64)
 
-    def __init__(self, root, mix, split, policies_path, val_size=(256, 448)):
+
+class FrameDataset(Dataset):
+    """`split='train'`: augmented crops; `split='val'`: deterministic centre crop of val_size.
+    `sample_weights`: file of `read_sample_weights`, None = every sequence of a dataset is drawn equally often."""
+
+    def __init__(self, root, mix, split, policies_path, val_size=(256, 448), sample_weights=None):
         with open(policies_path, 'rb') as f:
             policies = tomllib.load(f)
         self.defaults = policies['defaults']
@@ -72,6 +93,12 @@ class FrameDataset(Dataset):
                     )
                 self.entries.append((ds_id, row))
                 self.dataset_of.append(ds_id)
+        self.sequence_weights = None
+        if sample_weights is not None:
+            self.sequence_weights = read_sample_weights(sample_weights, self.names, self.entries)
+            totals = np.bincount(self.dataset_of, self.sequence_weights)
+            if not totals.all():
+                raise ValueError(f'{sample_weights}: a dataset has only zero weights: {totals}')
 
     def __len__(self):
         return len(self.entries)
@@ -153,7 +180,8 @@ class FrameDataset(Dataset):
         """`native_crop`: a window of that size from the frames as stored (no resize, no padding), only from sequences that hold it."""
         crop = native_crop or self.defaults['crop']
         for attempt in range(len(self.entries)):
-            if native_crop and not self.large_enough(index, native_crop):
+            excluded = self.sequence_weights is not None and self.sequence_weights[index] == 0
+            if excluded or (native_crop and not self.large_enough(index, native_crop)):
                 index = (index + 1) % len(self.entries)
                 continue
             ds_id, row = self.entries[index]
@@ -217,13 +245,15 @@ class MixSampler(Sampler):
     """Per-epoch sample list of a weighted dataset mix, sharded over ranks.
 
     Dataset `d` with weight `w` contributes round(w * len(d)) draws per epoch: floor(w) full
-    passes plus a random subset for the fraction. The list depends only on (seed, epoch), so a
-    resumed run sees the same samples as an uninterrupted one.
+    passes plus a random subset for the fraction. With `dataset.sequence_weights` the number of
+    draws per dataset stays the same and they are shared out in proportion to the weights. The list
+    depends only on (seed, epoch), so a resumed run sees the same samples as an uninterrupted one.
     """
 
     def __init__(self, dataset, weights, rank, world_size, seed, batch_size=None):
         self.batch_size = batch_size
         self.dataset_of = np.asarray(dataset.dataset_of)
+        self.sequence_weights = dataset.sequence_weights
         self.weights = [weights[name] for name in dataset.names]
         self.rank, self.world_size, self.seed, self.epoch = rank, world_size, seed, 0
         counts = [int((self.dataset_of == d).sum()) for d in range(len(self.weights))]
@@ -245,6 +275,9 @@ class MixSampler(Sampler):
             idx = np.flatnonzero(
                 (self.dataset_of == d) if keep is None else (self.dataset_of == d) & keep
             )
+            if self.sequence_weights is not None:
+                parts.append(self.weighted_draws(rng, idx, round(w * len(idx))))
+                continue
             extra = round(w * len(idx)) - int(w) * len(idx)
             parts.append(np.tile(idx, int(w)))
             if extra > 0:
@@ -252,6 +285,15 @@ class MixSampler(Sampler):
         order = np.concatenate(parts)
         rng.shuffle(order)
         return order
+
+    def weighted_draws(self, rng, idx, count):
+        """`count` draws from `idx`, each entry its expected number of times rounded down or up (systematic sampling
+        in a random order)."""
+        idx = rng.permutation(idx)
+        bounds = np.cumsum(self.sequence_weights[idx])
+        bounds = np.floor(bounds * (count / bounds[-1]) + rng.random())
+        bounds[-1] = count
+        return np.repeat(idx, np.diff(bounds, prepend=0).astype(int))
 
     def __iter__(self):
         order = self.draw(np.random.default_rng((self.seed, self.epoch)))

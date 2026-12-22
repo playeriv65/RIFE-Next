@@ -197,3 +197,76 @@ def test_resume_keeps_augmentation_order_across_multiple_pauses(root, workers):
         assert torch.equal(torch.get_rng_state(), final_rng)
         torch.testing.assert_close(received, expected, rtol=0, atol=0)
     random.setstate(before)
+
+
+def write_weights(path, dataset, weight):
+    rows = [
+        {'dataset': dataset.names[d], 'seq': row['seq'], 'weight': weight(d, row['seq'])}
+        for d, row in dataset.entries
+    ]
+    path.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    return str(path)
+
+
+def test_sample_weights_set_how_often_a_sequence_is_drawn(root, tmp_path):
+    path, policies = root
+    mix = parse_mix('vimeo_triplet:3,seven:1.5')
+    plain = FrameDataset(path, mix, 'train', policies)
+    heavy = {'s000': 4.0, 's001': 0.0}
+    file = write_weights(tmp_path / 'w.jsonl', plain, lambda d, seq: heavy.get(seq, 1.0))
+    train = FrameDataset(path, mix, 'train', policies, sample_weights=file)
+    drawn = np.zeros((40, len(train)), int)
+    for epoch in range(40):
+        ranks = [MixSampler(train, mix, r, 2, 5) for r in range(2)]
+        for sampler in ranks:
+            sampler.set_epoch(epoch)
+        order = [i for sampler in ranks for i in sampler]
+        assert len(order) == 36  # as many as without weights: 3 x 10 + 1.5 x 4
+        drawn[epoch] = np.bincount(order, minlength=len(train))
+    # 30 draws over weights 4, 0, 8 x 1 and 6 over 4, 0, 1, 1: every epoch gives the expectation rounded down or up
+    expected = np.array([10, 0, *[2.5] * 8, 4, 0, 1, 1])
+    assert (np.abs(drawn - expected) < 1 + 1e-9).all()
+    np.testing.assert_allclose(drawn.mean(0), expected, atol=0.3)
+    again = MixSampler(train, mix, 1, 2, 5)
+    again.set_epoch(39)
+    assert list(again) == list(ranks[1])
+
+
+def test_equal_sample_weights_draw_every_sequence_as_often_as_none(root, tmp_path):
+    path, policies = root
+    mix = parse_mix('vimeo_triplet:2,seven:1')
+    plain = FrameDataset(path, mix, 'train', policies)
+    file = write_weights(tmp_path / 'w.jsonl', plain, lambda d, seq: 0.7)
+    train = FrameDataset(path, mix, 'train', policies, sample_weights=file)
+    counts = [np.bincount(list(MixSampler(d, mix, 0, 1, 5))).tolist() for d in (plain, train)]
+    assert counts[0] == counts[1] == [2] * 10 + [1] * 4
+
+
+def test_a_static_pair_is_not_replaced_by_an_excluded_sequence(root, tmp_path, monkeypatch):
+    path, policies = root
+    mix = parse_mix('vimeo_triplet')
+    plain = FrameDataset(path, mix, 'train', policies)
+    file = write_weights(tmp_path / 'w.jsonl', plain, lambda d, seq: float(seq != 's001'))
+    train = FrameDataset(path, mix, 'train', policies, sample_weights=file)
+    train.policies[0]['min_mean_diff'] = 0.005
+    read = FrameDataset.read_frame
+    still = lambda self, ds, row, k: read(self, ds, row, 0 if row['seq'] == 's000' else k)
+    monkeypatch.setattr(FrameDataset, 'read_frame', still)
+    assert train[0][2][0].item() == 2
+
+
+def test_sample_weights_must_name_every_training_sequence(root, tmp_path):
+    path, policies = root
+    mix = parse_mix('vimeo_triplet')
+    file = tmp_path / 'w.jsonl'
+    write_weights(file, FrameDataset(path, mix, 'train', policies), lambda d, seq: 1.0)
+    lines = file.read_text().splitlines()
+    for text, message in (
+        ('\n'.join(lines[1:]), 'no weight for 1 of 10'),
+        ('\n'.join([*lines, lines[0]]), 'listed twice'),
+        ('\n'.join(lines).replace('1.0', '-1.0', 1), 'bad weight'),
+        ('\n'.join(lines).replace('1.0', '0.0'), 'only zero weights'),
+    ):
+        file.write_text(text)
+        with pytest.raises(ValueError, match=message):
+            FrameDataset(path, mix, 'train', policies, sample_weights=str(file))

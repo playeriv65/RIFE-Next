@@ -205,19 +205,30 @@ def test_steps_option_fixes_total_steps(tmp_path):
     assert train[steps]['lr'] == learning_rate(recipe_dict, steps - 1, steps, 1e-4, 2)
 
 
-def test_pause_mid_epoch_preserves_prefetched_batches_and_ema(tmp_path):
-    """Two ranks, two workers per rank, pause before the first logging boundary."""
+@pytest.mark.parametrize('weighted', [False, True])
+def test_pause_mid_epoch_preserves_prefetched_batches_and_ema(tmp_path, weighted):
+    """Two ranks, two workers per rank, pause before the first logging boundary; `weighted`: with --sample_weights."""
     recipe, size = CASES[0]
     train_root = str(tmp_path / 'data')
     policies = make_root(train_root, crop=size)
     full, part = tmp_path / 'full', tmp_path / 'part'
+    weights = tmp_path / 'weights.jsonl'
+    weight = {'s000': 0, 's001': 3}
+    lines = [
+        json.dumps({'dataset': name, 'seq': f's{i:03d}', 'weight': weight.get(f's{i:03d}', 1)})
+        for name, n in (('vimeo_triplet', 12), ('seven', 6))
+        for i in range(n)
+    ]
+    weights.write_text('\n'.join(lines))
 
-    def run(folder):
+    def run(folder, check=True):
         cmd, env = command(train_root, policies, str(folder), recipe, size)
         cmd.extend(
             ['--num_workers', '2', '--log_interval', '2', '--epoch', '2', '--keep_all_checkpoints']
         )
-        subprocess.run(cmd, env=env, cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+        if weighted:
+            cmd.extend(['--sample_weights', str(weights)])
+        return subprocess.run(cmd, env=env, cwd=ROOT, check=check, capture_output=True, text=True)
 
     part.mkdir()
     pause = part / 'PAUSE'
@@ -242,3 +253,7 @@ def test_pause_mid_epoch_preserves_prefetched_batches_and_ema(tmp_path):
             torch.load(d / 'checkpoints' / last / filename, weights_only=True) for d in (part, full)
         ]
         torch.testing.assert_close(*saved, rtol=0, atol=0)
+    if weighted:
+        weights.write_text('\n'.join(lines).replace('3}', '2}'))
+        refused = run(part, check=False)
+        assert refused.returncode != 0 and 'sample_weights' in refused.stderr
