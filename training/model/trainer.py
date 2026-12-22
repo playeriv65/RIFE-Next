@@ -61,6 +61,8 @@ class FusedAdamW(AdamW):
 class Trainer:
     """Student `wrapped_student` (trained, DDP), EMA copies `ema_flownet` / `ema_encoder`."""
 
+    vgg_class = VGGPerceptualLoss
+
     def __init__(self, recipe, accelerator):
         self.recipe = recipe
         self.accelerator = accelerator
@@ -77,11 +79,7 @@ class Trainer:
         self.ssim = SSIM(loss['ssim_window'], loss['ssim_stride']).to(self.device)
         self.milo = MILOLoss(loss['milo'], self.device) if 'milo' in loss else None
         if self.milo is None:
-            if 'perceptual' in loss:
-                vgg = build_perceptual(loss['perceptual'], loss['vgg_indices'], loss['vgg_weights'])
-            else:
-                vgg = self.build_vgg(loss['vgg_indices'], loss['vgg_weights'])
-            self.vgg = vgg.to(self.device)
+            self.vgg = self.build_perceptual(loss).to(self.device)
         self.sync_ema()
         self.window_stats = None
         accelerator.register_for_checkpointing(self.ema_flownet, self.ema_encoder)
@@ -98,9 +96,11 @@ class Trainer:
     def build_optimizer(parameters, weight_decay):
         return FusedAdamW(parameters, lr=1e-6, weight_decay=weight_decay)
 
-    @staticmethod
-    def build_vgg(indices, weights):
-        return VGGPerceptualLoss(indices, weights)
+    @classmethod
+    def build_perceptual(cls, loss):
+        """The loss module of `[loss.perceptual]`, by default VGG19 feature L1 + Gram with `vgg_weights`."""
+        options = loss.get('perceptual', {'kind': 'vgg19'})
+        return build_perceptual(options, loss['vgg_indices'], loss['vgg_weights'], cls.vgg_class)
 
     @property
     def student(self):
