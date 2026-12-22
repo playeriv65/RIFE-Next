@@ -4,8 +4,9 @@ import torch.nn.functional as F
 _GRIDS = {}
 
 
-def warp(tenInput, tenFlow):
-    """Backward-warp `tenInput` by `tenFlow` (pixels) with bilinear sampling and border padding."""
+def warp(tenInput, tenFlow, mode='bilinear'):
+    """Backward-warp `tenInput` by `tenFlow` (pixels) with bilinear sampling and border padding. `mode='bicubic'` is
+    `grid_sample`'s a = -0.75 cubic, the counterpart of the ONNX graphs with `output_kernel='bicubic'`."""
     key = (str(tenFlow.device), tenFlow.shape[2], tenFlow.shape[3])
     if key not in _GRIDS:
         h, w = tenFlow.shape[2], tenFlow.shape[3]
@@ -22,7 +23,7 @@ def warp(tenInput, tenFlow):
     )
     g = (_GRIDS[key] + tenFlow).permute(0, 2, 3, 1)
     return torch.nn.functional.grid_sample(
-        input=tenInput, grid=g, mode='bilinear', padding_mode='border', align_corners=True
+        input=tenInput, grid=g, mode=mode, padding_mode='border', align_corners=True
     )
 
 
