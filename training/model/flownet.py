@@ -85,10 +85,15 @@ class ResConv(nn.Module):
         return self.relu(self.conv(x) * self.beta + x)
 
 
-class IFBlock(nn.Module):
-    """One refinement block: flow (4), mask (1) and confidence/feature (8) maps."""
+# Maps of one further sample per frame: offsets of the two flows (4, in pixels of the block's grid) and one logit per frame.
+SAMPLE_MAPS = 6
 
-    def __init__(self, in_planes, c=64, depth=8, dilations=None):
+
+class IFBlock(nn.Module):
+    """One refinement block: flow (4), mask (1) and confidence/feature (8) maps. With `samples` > 1 also `SAMPLE_MAPS` maps for every
+    further sample per frame of its blended output (`blend_samples`), from a second output convolution that starts at zero."""
+
+    def __init__(self, in_planes, c=64, depth=8, dilations=None, samples=1):
         super().__init__()
         dilations = (1,) * depth if dilations is None else tuple(dilations)
         if len(dilations) != depth:
@@ -99,9 +104,20 @@ class IFBlock(nn.Module):
         )
         self.convblock = nn.Sequential(*[ResConv(c, d) for d in dilations])
         self.lastconv = nn.Sequential(nn.ConvTranspose2d(c, 4 * 13, 4, 2, 1), nn.PixelShuffle(2))
+        self.sampleconv = None
+        if samples > 1:
+            maps = SAMPLE_MAPS * (samples - 1)
+            self.sampleconv = nn.Sequential(
+                nn.ConvTranspose2d(c, 4 * maps, 4, 2, 1), nn.PixelShuffle(2)
+            )
+            nn.init.zeros_(self.sampleconv[0].weight)
+            nn.init.zeros_(self.sampleconv[0].bias)
 
     def decode(self, x):
-        return self.lastconv(self.convblock(self.conv0(x)))
+        x = self.convblock(self.conv0(x))
+        if self.sampleconv is None:
+            return self.lastconv(x)
+        return torch.cat((self.lastconv(x), self.sampleconv(x)), 1)
 
     def forward(self, x, flow, scale=1, area=False):
         """`area`: downsample the inputs (images, features, mask, flow) by averaging instead of bilinear point samples."""
@@ -194,6 +210,7 @@ def finish_cascade(
     warped,
     warped_feats,
     last_feat,
+    blended=None,
 ):
     """Everything after the student blocks (author's Flownet.py), shared by the full graph and the
     light candidates: confidence-weighted teacher, gt-guided teacher block, per-block blended frames,
@@ -203,7 +220,8 @@ def finish_cascade(
     its first feat channel, all at full resolution; `warped[i]` = (img0, img1) sampled for the output
     with block i's flow; `warp_fn(source0, flow)` does the same for the teachers, `source0` / `source1` being the frames as it
     reads them (the frames themselves, or their B-spline coefficients); `warped_feats` = (f0, f1) warped by the last flow at
-    full resolution; `last_feat` = the last block's 8 feat channels. Without gt (inference, `gt.shape[1] == 0`) only the blended frames form.
+    full resolution; `last_feat` = the last block's 8 feat channels; `blended[i]` replaces the blend of `warped[i]` as block i's output
+    frame unless it is None. Without gt (inference, `gt.shape[1] == 0`) only the blended frames form.
     """
     has_gt = gt.shape[1] == 3
     n = len(flow_list)
@@ -259,7 +277,10 @@ def finish_cascade(
         target2 = flow_teacher2.detach().clamp(-extent, extent)
     for i in range(n):
         mask_out.append(torch.sigmoid(mask_list[i]))
-        merged.append(warped[i][0] * mask_out[i] + warped[i][1] * (1 - mask_out[i]))
+        if blended is None or blended[i] is None:
+            merged.append(warped[i][0] * mask_out[i] + warped[i][1] * (1 - mask_out[i]))
+        else:
+            merged.append(blended[i])
         if has_gt:
             loss_mask = (
                 ((merged[i] - gt).abs().mean(1, True) > (merged_teacher - gt).abs().mean(1, True))
@@ -303,6 +324,7 @@ class FlowNetCascade(nn.Module):
         dilations=None,
         area_downsample=False,
         output_kernel='catmull_rom',
+        output_samples=(1, 1, 1, 1, 1),
     ):
         """`area_downsample`: every block input is downsampled by area averaging (`area_resize`) instead of bilinear point
         samples: in `full` the block's whole input at 1/scale, in `level_res` the images and Encoder features of each
@@ -313,7 +335,9 @@ class FlowNetCascade(nn.Module):
         blended output, the gt-guided teacher and the time predictor stay in color.
         `output_kernel`: how the blended frames of every block and both teachers sample the input frames: `catmull_rom`, or
         `bspline9`, the cubic B-spline with a 9-tap prefilter. The weights do not tell which one they were trained with.
-        The warps a block reads are bilinear."""
+        The warps a block reads are bilinear.
+        `output_samples`: per block, how many positions of each input frame its blended frame reads (`blend_samples`). The teachers and
+        the warps of the next block keep one."""
         super().__init__()
         if cascade not in ('full', 'level_res'):
             raise ValueError(f'unknown cascade {cascade!r}')
@@ -321,6 +345,10 @@ class FlowNetCascade(nn.Module):
             raise ValueError(
                 f'unknown output_kernel {output_kernel!r}; choose from {OUTPUT_KERNELS}'
             )
+        if len(output_samples) != 5 or min(output_samples) < 1:
+            raise ValueError(f'output_samples needs five positive numbers, not {output_samples}')
+        if cascade != 'full' and max(output_samples) > 1:
+            raise ValueError('output_samples > 1 requires the full cascade')
         self.cons_weight = cons_weight
         self.cascade = cascade
         self.residual_mask = residual_mask
@@ -330,18 +358,40 @@ class FlowNetCascade(nn.Module):
         self.image_channels = 1 if luma_input else 3
         pair = 2 * self.image_channels
         dilations = (None,) * 5 if dilations is None else dilations
-        self.block0 = IFBlock(pair + 1 + 8, c=widths[0], depth=depths[0], dilations=dilations[0])
+        self.block0 = IFBlock(
+            pair + 1 + 8,
+            c=widths[0],
+            depth=depths[0],
+            dilations=dilations[0],
+            samples=output_samples[0],
+        )
         self.block1 = IFBlock(
-            pair + 2 + 4 + 8 + 8, c=widths[1], depth=depths[1], dilations=dilations[1]
+            pair + 2 + 4 + 8 + 8,
+            c=widths[1],
+            depth=depths[1],
+            dilations=dilations[1],
+            samples=output_samples[1],
         )
         self.block2 = IFBlock(
-            pair + 2 + 4 + 8 + 8, c=widths[2], depth=depths[2], dilations=dilations[2]
+            pair + 2 + 4 + 8 + 8,
+            c=widths[2],
+            depth=depths[2],
+            dilations=dilations[2],
+            samples=output_samples[2],
         )
         self.block3 = IFBlock(
-            pair + 2 + 4 + 8 + 8, c=widths[3], depth=depths[3], dilations=dilations[3]
+            pair + 2 + 4 + 8 + 8,
+            c=widths[3],
+            depth=depths[3],
+            dilations=dilations[3],
+            samples=output_samples[3],
         )
         self.block4 = IFBlock(
-            pair + 2 + 4 + 8 + 8, c=widths[4], depth=depths[4], dilations=dilations[4]
+            pair + 2 + 4 + 8 + 8,
+            c=widths[4],
+            depth=depths[4],
+            dilations=dilations[4],
+            samples=output_samples[4],
         )
         self.encode = self.make_encoder()
         self.teacher = IFBlock(teacher_in_planes(4), c=teacher_width)
@@ -371,6 +421,20 @@ class FlowNetCascade(nn.Module):
         if self.output_kernel == 'bspline9':
             return warp_bspline(source, flow)
         return warp_catmull_rom(source, flow)
+
+    def blend_samples(self, source0, source1, warped, flow, mask, maps, scale):
+        """Output frame from several samples per frame: `warped` = the two frames at `flow` with logits `mask` and 0, and for every
+        `SAMPLE_MAPS` channels of `maps` both frames at the flow plus an offset (in pixels at 1/`scale`), with their own logits; softmax
+        over all. A pixel at a motion edge can so take either side from either frame. Zero maps give the blend of `warped` with
+        sigmoid(mask)."""
+        frames, logits = [*warped], [mask, torch.zeros_like(mask)]
+        for m in maps.split(SAMPLE_MAPS, 1):
+            moved = flow + m[:, :4] * scale
+            frames.append(self.output_warp(source0, moved[:, :2]))
+            frames.append(self.output_warp(source1, moved[:, 2:]))
+            logits += [mask + m[:, 4:5], m[:, 5:6]]
+        weights = torch.cat(logits, 1).softmax(1).split(1, 1)
+        return sum(w * f for w, f in zip(weights, frames))
 
     def block_image(self, img):
         """What the student blocks see of a BGR frame."""
@@ -441,6 +505,7 @@ class FlowNetCascade(nn.Module):
         mask_list = []
         feat_list = []
         warped = []
+        blended = [None] * 5
         warped_img0 = img0
         warped_img1 = img1
         flow = mask = feat = warped_f0 = warped_f1 = None
@@ -495,6 +560,7 @@ class FlowNetCascade(nn.Module):
                     scale=scale[i],
                     area=self.area_downsample,
                 )
+            feat, sample_maps = feat[:, :8], feat[:, 8:]
             mask_list.append(mask)
             flow_list.append(flow)
             feat_list.append(feat[:, :1])
@@ -505,6 +571,10 @@ class FlowNetCascade(nn.Module):
             warped.append(
                 (self.output_warp(source0, flow[:, :2]), self.output_warp(source1, flow[:, 2:4]))
             )
+            if sample_maps.shape[1]:
+                blended[i] = self.blend_samples(
+                    source0, source1, warped[-1], flow, mask, sample_maps, scale[i]
+                )
         return finish_cascade(
             self.teacher,
             self.cons_weight,
@@ -521,4 +591,5 @@ class FlowNetCascade(nn.Module):
             warped,
             (warped_f0, warped_f1),
             feat,
+            blended,
         )
