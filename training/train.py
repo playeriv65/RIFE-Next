@@ -519,7 +519,7 @@ def train(trainer, accelerator, recipe):
                 state.step,
                 state.epoch >= epochs,
             )
-            review.publish(final=state.epoch >= epochs)
+            review.publish()
     if state.epoch >= epochs:
         if main:
             print(f'training already complete ({epochs} epochs)', flush=True)
@@ -659,7 +659,7 @@ def train(trainer, accelerator, recipe):
                 state.step,
                 state.epoch == epochs or stopping,
             )
-            review.publish(final=state.epoch == epochs or stopping)
+            review.publish()
         pausing = pausing or pause_requested(accelerator, pause_file)
         finished = bool(args.stop_after_epoch) and state.epoch >= args.stop_after_epoch
         if stopping or pausing or finished:
