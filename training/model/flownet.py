@@ -16,6 +16,7 @@ from model.warplayer import (
     warp,
     warp_bspline,
     warp_catmull_rom,
+    warp_half_resolution,
 )
 
 
@@ -55,16 +56,20 @@ def area_resize(x, size):
 
 
 class Encoder(nn.Module):
-    """Per-image feature encoder (4 channels at full resolution). With `luma_input` it reads only
-    the Y plane of the BGR frame it is given."""
+    """Per-image feature encoder (4 channels at full resolution, or with `feature_stride` = 2 at half resolution). With
+    `luma_input` it reads only the Y plane of the BGR frame it is given."""
 
-    def __init__(self, luma_input=False):
+    def __init__(self, luma_input=False, feature_stride=1):
         super().__init__()
+        if feature_stride not in (1, 2):
+            raise ValueError(f'feature_stride must be 1 or 2, not {feature_stride}')
         self.luma_input = luma_input
         self.cnn0 = nn.Conv2d(1 if luma_input else 3, 16, 3, 2, 1)
         self.cnn1 = nn.Conv2d(16, 16, 3, 1, 1)
         self.cnn2 = nn.Conv2d(16, 16, 3, 1, 1)
-        self.cnn3 = nn.ConvTranspose2d(16, 4, 4, 2, 1)
+        self.cnn3 = (
+            nn.ConvTranspose2d(16, 4, 4, 2, 1) if feature_stride == 1 else nn.Conv2d(16, 4, 3, 1, 1)
+        )
         self.relu = nn.LeakyReLU(0.2, True)
 
     def forward(self, x, feat=False):
@@ -91,6 +96,23 @@ class ResConv(nn.Module):
         return self.relu(self.conv(x) * self.beta + x)
 
 
+class ImageStem(nn.Module):
+    """First convolution of a full-resolution block, stride 2, that reads only its first `full` channels (the warped images) at full
+    resolution. The other inputs are smooth maps (features and earlier outputs, computed at 1/2 resolution or less): a 1x1 convolution
+    takes them at every second pixel."""
+
+    def __init__(self, in_planes, out_planes, full):
+        super().__init__()
+        self.channels = full
+        self.images = nn.Conv2d(full, out_planes, 3, 2, 1)
+        self.maps = nn.Conv2d(in_planes - full, out_planes, 1, bias=False)
+        self.relu = nn.LeakyReLU(0.2, True)
+
+    def forward(self, x):
+        n = self.channels
+        return self.relu(self.images(x[:, :n]) + self.maps(x[:, n:, ::2, ::2]))
+
+
 # Maps of one further sample per frame: offsets of the two flows (4, in pixels of the block's grid) and one logit per frame.
 SAMPLE_MAPS = 6
 
@@ -99,15 +121,27 @@ class IFBlock(nn.Module):
     """One refinement block: flow (4), mask (1) and confidence/feature (8) maps. With `samples` > 1 also `SAMPLE_MAPS` maps for every
     further sample per frame of its blended output (`blend_samples`), from a second output convolution that starts at zero.
     The maps come out at the resolution of the block's input, or with `output_stride` = 4 at that of its ResConv layers, from a plain
-    3x3 convolution; `forward` enlarges them bilinearly to the frame in both cases."""
+    3x3 convolution; `forward` enlarges them bilinearly to the frame in both cases. `stem_channels`: see `ImageStem`; None = an ordinary
+    first convolution."""
 
-    def __init__(self, in_planes, c=64, depth=8, dilations=None, samples=1, output_stride=1):
+    def __init__(
+        self,
+        in_planes,
+        c=64,
+        depth=8,
+        dilations=None,
+        samples=1,
+        output_stride=1,
+        stem_channels=None,
+    ):
         super().__init__()
         dilations = (1,) * depth if dilations is None else tuple(dilations)
         if len(dilations) != depth:
             raise ValueError(f'{len(dilations)} dilations for {depth} ResConv layers')
         self.conv0 = nn.Sequential(
-            conv(in_planes, c // 2, 3, 2, 1),
+            conv(in_planes, c // 2, 3, 2, 1)
+            if stem_channels is None
+            else ImageStem(in_planes, c // 2, stem_channels),
             conv(c // 2, c, 3, 2, 1),
         )
         self.convblock = nn.Sequential(*[ResConv(c, d) for d in dilations])
@@ -345,6 +379,8 @@ class FlowNetCascade(nn.Module):
         output_samples=(1, 1, 1, 1, 1),
         flow_gradient_blur=0,
         block4_output_stride=1,
+        block4_image_stem=False,
+        feature_stride=1,
     ):
         """`area_downsample`: every block input is downsampled by area averaging (`area_resize`) instead of bilinear point
         samples: in `full` the block's whole input at 1/scale, in `level_res` the images and Encoder features of each
@@ -361,7 +397,9 @@ class FlowNetCascade(nn.Module):
         `flow_gradient_blur`: training only. The flow gradient of every blended frame is the mean of the sampled frame's own derivative and
         that of the frame blurred with this Gaussian sigma (pixels), which still points to the match when the flow is off by more than
         the kernel's two pixels (Jiang et al., ICCV 2019); 0 = its own only.
-        `block4_output_stride`: 4 = block 4 still reads full-resolution inputs but predicts flow and mask on the 1/4 grid of its layers."""
+        `block4_output_stride`: 4 = block 4 still reads full-resolution inputs but predicts flow and mask on the 1/4 grid of its layers.
+        `block4_image_stem`: of block 4's inputs only the warped images enter at full resolution (`ImageStem`).
+        `feature_stride`: 2 = the Encoder's features have half the resolution of the frame; warps sample that map."""
         super().__init__()
         if cascade not in ('full', 'level_res'):
             raise ValueError(f'unknown cascade {cascade!r}')
@@ -371,14 +409,18 @@ class FlowNetCascade(nn.Module):
             )
         if len(output_samples) != 5 or min(output_samples) < 1:
             raise ValueError(f'output_samples needs five positive numbers, not {output_samples}')
-        if cascade != 'full' and (max(output_samples) > 1 or block4_output_stride > 1):
-            raise ValueError('output_samples > 1 and block4_output_stride require the full cascade')
+        special = (max(output_samples), block4_output_stride, block4_image_stem, feature_stride)
+        if cascade != 'full' and special != (1, 1, False, 1):
+            raise ValueError(
+                'output_samples > 1, block4_output_stride, block4_image_stem and feature_stride require the full cascade'
+            )
         self.cons_weight = cons_weight
         self.cascade = cascade
         self.residual_mask = residual_mask
         self.area_downsample = area_downsample
         self.output_kernel = output_kernel
         self.flow_gradient_blur = flow_gradient_blur
+        self.feature_stride = feature_stride
         self.luma_input = luma_input
         self.image_channels = 1 if luma_input else 3
         pair = 2 * self.image_channels
@@ -418,17 +460,24 @@ class FlowNetCascade(nn.Module):
             dilations=dilations[4],
             samples=output_samples[4],
             output_stride=block4_output_stride,
+            stem_channels=pair if block4_image_stem else None,
         )
         self.encode = self.make_encoder()
         self.teacher = IFBlock(teacher_in_planes(4), c=teacher_width)
         self.caltime = make_caltime(4)
 
     def make_encoder(self):
-        return Encoder(self.luma_input)
+        return Encoder(self.luma_input, self.feature_stride)
 
     def full_features(self, encoded):
-        """Full-resolution feature map [B, 4, H, W] of an `encode` output (time predictor, teacher, warped features)."""
-        return encoded
+        """Full-resolution feature map [B, 4, H, W] of an `encode` output (time predictor, teacher, first block)."""
+        if self.feature_stride == 1:
+            return encoded
+        return F.interpolate(encoded, scale_factor=2, mode='bilinear', align_corners=False)
+
+    def feature_warp(self, encoded, flow):
+        """An `encode` output sampled at full resolution, moved by `flow`."""
+        return (warp if self.feature_stride == 1 else warp_half_resolution)(encoded, flow)
 
     def level_source(self, img, encoded):
         """What a frame contributes to `level_res`, prepared once per frame: block image and features."""
@@ -597,8 +646,8 @@ class FlowNetCascade(nn.Module):
             feat_list.append(feat[:, :1])
             warped_img0 = warp(img0, flow[:, :2])
             warped_img1 = warp(img1, flow[:, 2:4])
-            warped_f0 = warp(f0, flow[:, :2])
-            warped_f1 = warp(f1, flow[:, 2:4])
+            warped_f0 = self.feature_warp(encoded0, flow[:, :2])
+            warped_f1 = self.feature_warp(encoded1, flow[:, 2:4])
             warped.append(
                 (self.output_warp(source0, flow[:, :2]), self.output_warp(source1, flow[:, 2:4]))
             )

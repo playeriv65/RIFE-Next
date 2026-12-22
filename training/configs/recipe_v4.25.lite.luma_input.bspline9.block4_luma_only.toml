@@ -1,0 +1,7 @@
+base = "recipe_v4.25.lite.luma_input.bspline9.block4_out4.toml"
+
+[arch]
+# Besides the output frame only the luma of the two warped frames is processed at full resolution: Encoder features at 1/2, the smooth inputs of block 4
+# (features, mask, flow, timestep) read at every second pixel, flow and mask predicted at 1/4 (base).
+feature_stride = 2
+block4_image_stem = true

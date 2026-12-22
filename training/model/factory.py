@@ -41,6 +41,8 @@ def build_flownet(recipe):
         'output_samples',
         'flow_gradient_blur',
         'block4_output_stride',
+        'block4_image_stem',
+        'feature_stride',
     ):
         if key in arch and ('candidate' in arch or switches['feature_pyramid']):
             raise ValueError(f'arch.{key} requires FlowNetCascade')
@@ -72,6 +74,8 @@ def build_flownet(recipe):
         output_samples=arch.get('output_samples', (1,) * 5),
         flow_gradient_blur=arch.get('flow_gradient_blur', 0),
         block4_output_stride=arch.get('block4_output_stride', 1),
+        block4_image_stem=arch.get('block4_image_stem', False),
+        feature_stride=arch.get('feature_stride', 1),
         **switches,
     )
 
@@ -86,5 +90,5 @@ def build_encoder(recipe):
     return (
         LightEncoder(_light_cfg(arch))
         if 'candidate' in arch
-        else Encoder(arch.get('luma_input', False))
+        else Encoder(arch.get('luma_input', False), arch.get('feature_stride', 1))
     )

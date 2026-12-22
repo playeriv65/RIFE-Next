@@ -29,6 +29,23 @@ def warp(tenInput, tenFlow, mode='bilinear'):
     )
 
 
+def warp_half_resolution(features, flow):
+    """`warp` of maps [B, C, H / 2, W / 2] by a full-resolution flow (full-resolution pixels), sampled at full resolution: the bilinear value of the
+    small map at the place of every full-resolution pixel. Zero flow gives the bilinear enlargement."""
+    h, w = flow.shape[2:]
+    rows = torch.arange(h, device=flow.device, dtype=flow.dtype).view(1, h, 1)
+    cols = torch.arange(w, device=flow.device, dtype=flow.dtype).view(1, 1, w)
+    x = (cols + 0.5 + flow[:, 0]) * 2 / w - 1
+    y = (rows + 0.5 + flow[:, 1]) * 2 / h - 1
+    return F.grid_sample(
+        features,
+        torch.stack((x, y), 3),
+        mode='bilinear',
+        padding_mode='border',
+        align_corners=False,
+    )
+
+
 def catmull_rom_weights(t):
     """Weights of the pixels at -1, 0, 1, 2 for a fraction t in [0, 1), and their derivatives in t."""
     u = 1 - t
