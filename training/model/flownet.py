@@ -97,9 +97,11 @@ SAMPLE_MAPS = 6
 
 class IFBlock(nn.Module):
     """One refinement block: flow (4), mask (1) and confidence/feature (8) maps. With `samples` > 1 also `SAMPLE_MAPS` maps for every
-    further sample per frame of its blended output (`blend_samples`), from a second output convolution that starts at zero."""
+    further sample per frame of its blended output (`blend_samples`), from a second output convolution that starts at zero.
+    The maps come out at the resolution of the block's input, or with `output_stride` = 4 at that of its ResConv layers, from a plain
+    3x3 convolution; `forward` enlarges them bilinearly to the frame in both cases."""
 
-    def __init__(self, in_planes, c=64, depth=8, dilations=None, samples=1):
+    def __init__(self, in_planes, c=64, depth=8, dilations=None, samples=1, output_stride=1):
         super().__init__()
         dilations = (1,) * depth if dilations is None else tuple(dilations)
         if len(dilations) != depth:
@@ -109,7 +111,15 @@ class IFBlock(nn.Module):
             conv(c // 2, c, 3, 2, 1),
         )
         self.convblock = nn.Sequential(*[ResConv(c, d) for d in dilations])
-        self.lastconv = nn.Sequential(nn.ConvTranspose2d(c, 4 * 13, 4, 2, 1), nn.PixelShuffle(2))
+        if output_stride not in (1, 4) or (output_stride > 1 and samples > 1):
+            raise ValueError(f'no output stride {output_stride} with {samples} samples per frame')
+        self.output_stride = output_stride
+        if output_stride == 4:
+            self.lastconv = nn.Sequential(nn.Conv2d(c, 13, 3, 1, 1))
+        else:
+            self.lastconv = nn.Sequential(
+                nn.ConvTranspose2d(c, 4 * 13, 4, 2, 1), nn.PixelShuffle(2)
+            )
         self.sampleconv = None
         if samples > 1:
             maps = SAMPLE_MAPS * (samples - 1)
@@ -145,7 +155,9 @@ class IFBlock(nn.Module):
                 )
             x = torch.cat((x, flow), 1)
         tmp = self.decode(x)
-        tmp = F.interpolate(tmp, scale_factor=scale, mode='bilinear', align_corners=False)
+        tmp = F.interpolate(
+            tmp, scale_factor=scale * self.output_stride, mode='bilinear', align_corners=False
+        )
         flow = tmp[:, :4] * scale
         mask = tmp[:, 4:5]
         conf = tmp[:, 5:]
@@ -332,6 +344,7 @@ class FlowNetCascade(nn.Module):
         output_kernel='catmull_rom',
         output_samples=(1, 1, 1, 1, 1),
         flow_gradient_blur=0,
+        block4_output_stride=1,
     ):
         """`area_downsample`: every block input is downsampled by area averaging (`area_resize`) instead of bilinear point
         samples: in `full` the block's whole input at 1/scale, in `level_res` the images and Encoder features of each
@@ -347,7 +360,8 @@ class FlowNetCascade(nn.Module):
         the warps of the next block keep one.
         `flow_gradient_blur`: training only. The flow gradient of every blended frame is the mean of the sampled frame's own derivative and
         that of the frame blurred with this Gaussian sigma (pixels), which still points to the match when the flow is off by more than
-        the kernel's two pixels (Jiang et al., ICCV 2019); 0 = its own only."""
+        the kernel's two pixels (Jiang et al., ICCV 2019); 0 = its own only.
+        `block4_output_stride`: 4 = block 4 still reads full-resolution inputs but predicts flow and mask on the 1/4 grid of its layers."""
         super().__init__()
         if cascade not in ('full', 'level_res'):
             raise ValueError(f'unknown cascade {cascade!r}')
@@ -357,8 +371,8 @@ class FlowNetCascade(nn.Module):
             )
         if len(output_samples) != 5 or min(output_samples) < 1:
             raise ValueError(f'output_samples needs five positive numbers, not {output_samples}')
-        if cascade != 'full' and max(output_samples) > 1:
-            raise ValueError('output_samples > 1 requires the full cascade')
+        if cascade != 'full' and (max(output_samples) > 1 or block4_output_stride > 1):
+            raise ValueError('output_samples > 1 and block4_output_stride require the full cascade')
         self.cons_weight = cons_weight
         self.cascade = cascade
         self.residual_mask = residual_mask
@@ -403,6 +417,7 @@ class FlowNetCascade(nn.Module):
             depth=depths[4],
             dilations=dilations[4],
             samples=output_samples[4],
+            output_stride=block4_output_stride,
         )
         self.encode = self.make_encoder()
         self.teacher = IFBlock(teacher_in_planes(4), c=teacher_width)

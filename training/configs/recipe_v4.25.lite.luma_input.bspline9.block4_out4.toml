@@ -1,0 +1,6 @@
+base = "recipe_v4.25.lite.luma_input.bspline9.toml"
+
+[arch]
+# Block 4 reads its full-resolution inputs as before and predicts flow and mask on the 1/4 grid of its layers, enlarged bilinearly like the outputs of
+# blocks 2 and 3. scripts/expand_checkpoint.py turns its last convolution into the average of the old one over that grid.
+block4_output_stride = 4
