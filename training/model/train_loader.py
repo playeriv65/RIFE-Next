@@ -28,7 +28,8 @@ class ReducedPictures:
 
     With `probability` a step replaces its batch by `batch_fraction` of the samples with `crop` x `crop` windows at the stored size of the frames
     (sequences that are too small are left out); the network sees them reduced to one of `sizes`. All of it is a function of (seed, epoch, step in
-    the epoch), the same on every rank and after a resume, and draws nothing from the random streams of the other steps."""
+    the epoch), the same on every rank and after a resume. The other steps keep their sequences and pyramid draws; their crops change, because the
+    workers' augmentation streams run through all batches."""
 
     def __init__(self, dataset, sampler, batch_size, probability, crop, sizes, batch_fraction):
         self.sampler, self.crop, self.sizes = sampler, crop, sizes
