@@ -1,0 +1,5 @@
+base = "recipe_v4.25.lite.luma_input.bspline9.block4_luma_only.toml"
+
+[loss]
+# VGG and Gram at B2 and B3 weigh as much as at the final block (docs/loss_weights.md).
+aux_perceptual_weight = 1.0
