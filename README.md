@@ -12,7 +12,7 @@ One new frame at 1080p: ms on three devices, and LPIPS, a measure of visible err
 
 | | lines seen | blocks run | Quadro RTX 6000 (2018) | Radeon 780M, laptop | OnePlus 15, phone | LPIPS |
 |---|---:|---:|---:|---:|---:|---:|
-| RIFE 4.25 lite | all | 5 | 2.60 | 14.2 | | 0.0426 |
+| RIFE 4.25 lite | all | 5 | 2.60 | 14.2 | 17.3 | 0.0426 |
 | RIFE-Next `all/4` | all | 5 | 2.15 | 11.1 | 14.6 | 0.0395 (−7.4%) |
 | RIFE-Next `720/4`, the default | 720 | 5 | 1.41 | 6.2 | 8.3 | 0.0396 (−7.1%) |
 | RIFE-Next `720/3` | 720 | 4 | 1.02 | 3.9 | 6.0 | 0.0401 (−5.9%) |
