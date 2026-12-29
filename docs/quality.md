@@ -30,12 +30,18 @@ RIFE 4.25 lite runs with its author's code and weights in PyTorch, fp32, with bi
 
 ## 4K
 
-1000 frames from films and Inter4K, 2026-12-25, measured with the training code. Difference to `all/4` in percent, with the standard error; + is worse:
+1000 pairs from films and Inter4K, same method. The author recommends scale 0.5 for 4K, so both are here; the differences are to scale 1:
 
-| level | LPIPS | FloLPIPS |
-|---|---:|---:|
-| `480/3` | +3.0 ± 0.5 | −0.4 ± 0.9 |
-| `720/3` | +1.3 ± 0.4 | −2.4 ± 0.8 |
-| `720/4` | +0.7 ± 0.5 | −3.3 ± 0.8 |
-| `1080/3` | +0.3 ± 0.3 | −3.1 ± 0.9 |
-| `1080/4` | −0.4 ± 0.3 | −3.7 ± 0.9 |
+| | LPIPS | % | FloLPIPS | % |
+|---|---:|---:|---:|---:|
+| RIFE 4.25 lite, scale 1 | 0.0536 | | 0.0885 | |
+| RIFE 4.25 lite, scale 0.5 | 0.0619 | +15.5 ± 0.9 | 0.0942 | +6.5 ± 1.1 |
+| `all/4` | 0.0500 | −6.7 ± 0.3 | 0.0832 | −6.0 ± 0.5 |
+| `1080/4` | 0.0501 | −6.4 ± 0.3 | 0.0811 | −8.3 ± 0.9 |
+| `1080/3` | 0.0505 | −5.7 ± 0.3 | 0.0816 | −7.8 ± 0.9 |
+| `720/4` | 0.0507 | −5.3 ± 0.4 | 0.0814 | −7.9 ± 0.8 |
+| `720/3` | 0.0510 | −4.9 ± 0.4 | 0.0821 | −7.2 ± 0.8 |
+| `480/3` | 0.0518 | −3.3 ± 0.4 | 0.0838 | −5.3 ± 0.9 |
+| `360/3` | 0.0530 | −1.1 ± 0.5 | 0.0870 | −1.6 ± 1.0 |
+
+- Every level is better than the original at scale 1. Against scale 0.5, `720/4` is 18% better in LPIPS.

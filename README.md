@@ -25,7 +25,7 @@ All times were measured with [rife.cpp](https://github.com/playeriv65/rife.cpp),
 
 `720/3` means: the network sees at most 720 lines of the picture and stops after block 3. Blocks are counted from 0, so four of the five run. The new frame always has the full size, because its pixels come from the two original frames.
 
-For frames of more than 1080 lines there are also `1080/3` and `1080/4`. At 1080p `all/4` looks no better than `720/4`; at 4K the levels from `480/3` to `1080/4` lie within 3% of `all/4` in LPIPS: [docs/quality.md](docs/quality.md).
+For frames of more than 1080 lines there are also `1080/3` and `1080/4`. At 1080p `all/4` looks no better than `720/4`; at 4K the levels from `480/3` to `1080/4` lie within 4% of `all/4` in LPIPS: [docs/quality.md](docs/quality.md).
 
 ## PyTorch
 
