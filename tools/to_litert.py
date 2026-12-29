@@ -6,7 +6,8 @@ python tools/to_litert.py 1920x1080 720/3 rife-1920x1080-720-3-cpu.tflite --cpu 
 Inputs: the first and the second picture [1, H, W, 3], RGB, 0 to 1, and the time [1, 1, 1, 1]. Output: the new picture [1, H, W, 3].
 
 The GPU delegate has one operator that reads a picture at computed places: the custom operator `Resampler`. The file for the GPU uses it, and only
-the delegate can run it. The file for the CPU has GATHER_ND in its place, which the delegate does not take. Weights are fp16 in both."""
+the delegate can run it. The file for the CPU has GATHER_ND in its place, which the delegate does not take. Weights are fp16 in both. Without the last
+correction of the motion (`refine`): the delegate lacks two of its operators."""
 
 import argparse
 import sys
@@ -60,7 +61,7 @@ class Fixed(torch.nn.Module):
 
     def forward(self, first, second, t):
         first, second = (v.permute(0, 3, 1, 2) for v in (first, second))
-        return self.net(first, second, t, self.level).permute(0, 2, 3, 1)
+        return self.net(first, second, t, self.level, refine=False).permute(0, 2, 3, 1)
 
 
 def convert(net, h, w, level, path, cpu=False):

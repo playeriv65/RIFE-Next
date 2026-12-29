@@ -1,10 +1,12 @@
-# RIFE 4.25 lite, fine-tuned
+# RIFE-Next
 
 [中文](README.zh.md)
 
-A network that makes new frames between two frames of a video: [RIFE](https://github.com/hzwer/Practical-RIFE) 4.25.lite by hzwer, fine-tuned so that it is faster and can stop early. For PyTorch, ONNX and LiteRT.
+A network that makes new frames between two frames of a video, for PyTorch, ONNX and LiteRT. It builds on [RIFE](https://github.com/hzwer/Practical-RIFE) 4.25.lite by hzwer and is not its official successor.
 
-It is the model `4.25.lite-exits` of [rife.cpp](https://github.com/playeriv65/rife.cpp), an experimental prototype. This repository has it without that engine.
+**The amount of computation is chosen at run time, from one set of weights:** how large the picture is that the network sees, and after which block it stops. A slow GPU and a fast one use the same weights.
+
+The weights are the model `4.25.lite-exits` of [rife.cpp](https://github.com/playeriv65/rife.cpp), an experimental prototype. This repository has it without that engine.
 
 ## Files
 
@@ -18,7 +20,7 @@ It is the model `4.25.lite-exits` of [rife.cpp](https://github.com/playeriv65/ri
 | [rife-4.25.lite-exits.gguf](https://github.com/playeriv65/rife.cpp/releases/tag/models-20261223) | rife.cpp | fp16 |
 | `flownet.pkl` | training | with the parts that only training uses |
 
-All but the first and the GGUF are in the [release](https://github.com/playeriv65/rife-lite-finetuned/releases/latest). Every format computes the picture of `rife.py`; [tests/test_formats.py](tests/test_formats.py) compares them.
+All but the first and the GGUF are in the [release](https://github.com/playeriv65/RIFE-Next/releases/latest). Every format computes the picture of `rife.py`; [tests/test_formats.py](tests/test_formats.py) compares them.
 
 ## PyTorch
 
@@ -62,7 +64,9 @@ At 1080p `all/4` is no better than `720/4`: LPIPS, a measure of visible errors, 
 | `1080/3` | +0.3 ± 0.3 | -3.1 ± 0.9 |
 | `1080/4` | -0.4 ± 0.3 | -3.7 ± 0.9 |
 
-These are measurements of rife.cpp, from its [docs/levels.md](https://github.com/playeriv65/rife.cpp/blob/main/docs/levels.md). rife.cpp also corrects the motion once more on the full frames; that step has no weights and is not in the files here.
+These are measurements of rife.cpp, from its [docs/levels.md](https://github.com/playeriv65/rife.cpp/blob/main/docs/levels.md).
+
+The motion is corrected once more on the full frames, as in rife.cpp; `refine=False` leaves that out. The LiteRT files do not have it, because LiteRT's GPU delegate lacks two of the operators.
 
 ## Speed
 
@@ -92,9 +96,18 @@ Inputs: the first picture, the second ([1, H, W, 3], RGB, 0 to 1) and the time (
 
 - Pictures are read at computed places with `Resampler`, a custom operator that LiteRT's GPU delegate brings along; the processor does not have it, hence the `-cpu` files.
 - **Ask the GPU for 32-bit floats** (`setPrecisionLossAllowed(false)`, in the newer interface `enforce_f32` or precision FP32). In 16 bits a place beyond pixel 1024 is a whole number, and the new frame gets visibly wrong.
+- **One file has one picture size and one level.** `tools/to_litert.py` makes others, as below.
 - Compared with PyTorch on a Quadro RTX 6000 (LiteRT 2.5.0, WebGPU, 2026-12-29): all operators on the GPU, largest difference 0.0007 of 1 at 32 bits.
 
+One new frame on a OnePlus 15 (Snapdragon 8 Elite Gen 5), GPU, 32-bit floats, all operators on the GPU, 2026-12-29. Copying to the GPU and back is included, converting Android bitmaps is not:
+
+| | `720/3` | `720/4` |
+|---|---:|---:|
+| 1024x576 | 196 ms | 252 ms |
+| 1920x1080 | 417 ms | 511 ms |
+
 ```
+pip install litert-torch==0.12.0
 python tools/to_litert.py 1920x1080 480/3 rife-1920x1080-480-3.tflite
 tools/phone.sh rife-1920x1080-480-3.tflite      its speed on an Android phone, through adb
 ```

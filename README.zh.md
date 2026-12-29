@@ -1,10 +1,12 @@
-# RIFE 4.25 lite 微调版
+# RIFE-Next
 
 [English](README.md)
 
-在视频的两帧之间补出新画面的神经网络：基于 hzwer 的 [RIFE](https://github.com/hzwer/Practical-RIFE) 4.25.lite 微调，速度更快，也能提前结束。可用于 PyTorch、ONNX 和 LiteRT。
+在视频的两帧之间补出新画面的神经网络，可用于 PyTorch、ONNX 和 LiteRT。它以 hzwer 的 [RIFE](https://github.com/hzwer/Practical-RIFE) 4.25.lite 为基础，不是 RIFE 的官方后续版本。
 
-它就是 [rife.cpp](https://github.com/playeriv65/rife.cpp) 自带的模型 `4.25.lite-exits`，是实验性的原型。这个仓库只有模型，不需要 rife.cpp 引擎。
+**同一份权重，运行时再选计算量：** 网络看多大的画面、算到第几级结束，都可以选。慢的 GPU 和快的 GPU 用的是同一份权重。
+
+这份权重就是 [rife.cpp](https://github.com/playeriv65/rife.cpp) 自带的模型 `4.25.lite-exits`，是实验性的原型。这个仓库只有模型，不需要 rife.cpp 引擎。
 
 ## 文件
 
@@ -18,7 +20,7 @@
 | [rife-4.25.lite-exits.gguf](https://github.com/playeriv65/rife.cpp/releases/tag/models-20261223) | rife.cpp | fp16 |
 | `flownet.pkl` | 训练 | 包含只在训练时用到的部分 |
 
-除第一个和 GGUF 以外，都在 [Release](https://github.com/playeriv65/rife-lite-finetuned/releases/latest) 里。各种格式算出的画面都和 `rife.py` 一致，由 [tests/test_formats.py](tests/test_formats.py) 逐一比较。
+除第一个和 GGUF 以外，都在 [Release](https://github.com/playeriv65/RIFE-Next/releases/latest) 里。各种格式算出的画面都和 `rife.py` 一致，由 [tests/test_formats.py](tests/test_formats.py) 逐一比较。
 
 ## PyTorch
 
@@ -62,7 +64,9 @@ new = net(first, second, t=0.5, level='720/4')  # RGB，[1, 3, H, W]，0 到 1�
 | `1080/3` | +0.3 ± 0.3 | -3.1 ± 0.9 |
 | `1080/4` | -0.4 ± 0.3 | -3.7 ± 0.9 |
 
-这些是 rife.cpp 的测量结果，出自它的 [docs/levels.md](https://github.com/playeriv65/rife.cpp/blob/main/docs/levels.md)。rife.cpp 还会在原尺寸画面上再修正一次运动；这一步没有权重，这里的文件不包含它。
+这些是 rife.cpp 的测量结果，出自它的 [docs/levels.md](https://github.com/playeriv65/rife.cpp/blob/main/docs/levels.md)。
+
+和 rife.cpp 一样，运动会在原尺寸画面上再修正一次，`refine=False` 可以关掉。LiteRT 文件没有这一步，因为 LiteRT 的 GPU delegate 缺少其中两个算子。
 
 ## 速度
 
@@ -92,9 +96,18 @@ python tools/to_onnx.py 720/4 rife-2560x1440-720-4.onnx --size 2560x1440
 
 - 按算出的位置取像素用的是 `Resampler`，这是 LiteRT 的 GPU delegate 自带的自定义算子；CPU 上没有它，所以另有 `-cpu` 文件。
 - **GPU 要设成 32 位浮点**（`setPrecisionLossAllowed(false)`，新接口是 `enforce_f32` 或精度 FP32）。16 位浮点在 1024 像素以后只能表示整数位置，新画面会明显出错。
+- **一个文件只对应一种画面尺寸和一个级别。** 其他的用 `tools/to_litert.py` 转换，命令见下。
 - 在 Quadro RTX 6000 上和 PyTorch 对比（LiteRT 2.5.0，WebGPU，2026-12-29）：全部算子在 GPU 上，32 位时最大误差 0.0007（满幅为 1）。
 
+在 OnePlus 15（骁龙 8 Elite Gen 5）的 GPU 上补一张画面的时间，32 位浮点，全部算子在 GPU 上，2026-12-29 测。包含画面传到 GPU 和传回，不包含 Android Bitmap 的转换：
+
+| | `720/3` | `720/4` |
+|---|---:|---:|
+| 1024x576 | 196 ms | 252 ms |
+| 1920x1080 | 417 ms | 511 ms |
+
 ```
+pip install litert-torch==0.12.0
 python tools/to_litert.py 1920x1080 480/3 rife-1920x1080-480-3.tflite
 tools/phone.sh rife-1920x1080-480-3.tflite      通过 adb 在 Android 手机上测速
 ```

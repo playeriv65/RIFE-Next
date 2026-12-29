@@ -4,7 +4,8 @@
     middle = net(first, second, t=0.5, level='720/4')        # RGB, [1, 3, H, W], 0 to 1
 
 The network finds the motion from both pictures to the wanted moment and a blend weight; the result is sampled from the two pictures at their
-full size. Graph after Practical-RIFE 4.25, https://github.com/hzwer/Practical-RIFE, MIT License, Copyright (c) 2021 hzwer; see LICENSE."""
+full size, after a last correction of the motion there. Graph after Practical-RIFE 4.25, https://github.com/hzwer/Practical-RIFE, MIT License,
+Copyright (c) 2021 hzwer; see LICENSE."""
 
 import torch
 import torch.nn.functional as F
@@ -15,20 +16,28 @@ LUMA = (0.2126, 0.7152, 0.0722)
 SCALES = (32, 16, 8, 4, 1)  # a block works on a grid of 1 / scale
 WIDTHS = (192, 128, 96, 64, 24)
 MULTIPLE = 4 * max(SCALES)  # width and height of the network's picture
+DAMPING = 4 / 255**2  # of the least squares, added to the mean squared slope
 PREFILTER = [(3**0.5 - 2) ** abs(k) for k in range(-4, 5)]
 
 
 def sample(x, column, row):
-    """x [1, C, h, w] at the places [1, 1, H, W], in its pixels, whose centres are at 0.5, 1.5, ...; outside of x its edge goes on."""
+    """x [1, C, h, w] at the places [1, 1, H, W] (or one row and one column of them), in its pixels, whose centres are at 0.5, 1.5, ...; outside of x its edge goes on."""
+    column, row = torch.broadcast_tensors(column, row)
     grid = torch.cat((2 * column / x.shape[3] - 1, 2 * row / x.shape[2] - 1), 1).permute(0, 2, 3, 1)
     return F.grid_sample(x, grid, 'bilinear', 'border', align_corners=False)
 
 
+def centres(x):
+    """The column of each of x's pixels [1, 1, 1, W] and the row [1, 1, H, 1]"""
+    h, w = x.shape[2:]
+    rows, columns = (torch.arange(n, dtype=x.dtype, device=x.device) + 0.5 for n in (h, w))
+    return columns.view(1, 1, 1, w), rows.view(1, 1, h, 1)
+
+
 def places(flow):
     """Columns and rows of all pixels, moved by a flow [1, 2, H, W]"""
-    h, w = flow.shape[2:]
-    rows, columns = (torch.arange(n, dtype=flow.dtype, device=flow.device) + 0.5 for n in (h, w))
-    return columns.view(1, 1, 1, w) + flow[:, :1], rows.view(1, 1, h, 1) + flow[:, 1:2]
+    column, row = centres(flow)
+    return column + flow[:, :1], row + flow[:, 1:2]
 
 
 def resize(x, size):
@@ -62,6 +71,45 @@ def sample_spline(x, column, row):
 
     columns, rows = pairs(column, x.shape[3]), pairs(row, x.shape[2])
     return sum(v * w * sample(x, c, r) for v, r in rows for w, c in columns).clamp(0, 1)
+
+
+def fit(x, y, inside, t, limit):
+    """A step of least squares (Lucas and Kanade): for every 4 x 4 pixels, from the 8 x 8 around them, the shift u, not longer than `limit`, with which
+    x moved by 2 t u and y moved by -2 (1 - t) u are most alike, up to a constant"""
+    h, w = x.shape[2:]
+    pad = 3, 3 + -w % 4, 3, 3 + -h % 4
+    seen, r = (F.pad(v, pad, mode='replicate') for v in (2 * (t * x + (1 - t) * y), (x - y) * inside))
+    dx, dy, r = (seen[..., 1:-1, 2:] - seen[..., 1:-1, :-2]) / 2, (seen[..., 2:, 1:-1] - seen[..., :-2, 1:-1]) / 2, r[..., 1:-1, 1:-1]
+    mean = lambda v: F.avg_pool2d(v, 8, 4)
+    covariance = lambda v, w: mean(v * w) - mean(v) * mean(w)
+    xx, xy, yy = covariance(dx, dx) + DAMPING, covariance(dx, dy), covariance(dy, dy) + DAMPING
+    xr, yr = covariance(dx, r), covariance(dy, r)
+    u = torch.cat((xy * yr - yy * xr, xy * xr - xx * yr), 1) / (xx * yy - xy * xy)
+    return u * (limit / (u * u).sum(1, keepdim=True).sqrt().clamp(min=1e-6)).clamp(max=1)
+
+
+def correction(flow, x, y, t, coarse):
+    """What to add to the flow so that x and y, the luma of the frames, are more alike: a step at 1/4 of their size if `coarse` is 1 (not 0), one at 1/2 and
+    one at the full size. `flow` is a function of columns and rows. Away from the middle only a coarse flow gains from it."""
+    h, w = x.shape[2:]
+    helps = coarse + (1 - coarse) * torch.as_tensor(t == 0.5, dtype=x.dtype, device=x.device)
+    both = lambda u: torch.cat((2 * t * u, (2 * t - 2) * u), 1)
+    steps = []  # shifts and the pixels of the frame that one of them stands for
+    added = lambda c, r: sum(both(sample(u, c / cell, r / cell)) for u, cell in steps)
+    for s, limit in ((4, 3 * coarse), (2, 1.5 * helps), (1, 1.5 * helps)):
+        p, q = (F.avg_pool2d(F.pad(v, (0, -w % s, 0, -h % s), mode='replicate'), s) for v in (x, y))
+        c, r = (v * s for v in centres(p))
+        if s == 1:  # 2 x 2 pixels take the flow of the place where they meet: 0.5, 2, 2, 4, 4, ...
+            c, r = ((((v + 0.5) / 2).floor() * 2).clamp(0.5, n - 0.5) for v, n in ((c, w), (r, h)))
+        f = flow(c, r) + added(c, r)
+        inside = 1.0
+        for v, n in ((c + f[:, :1], w), (r + f[:, 1:2], h), (c + f[:, 2:3], w), (r + f[:, 3:], h)):
+            inside = inside * ((v >= 0.5) & (v <= n - 0.5))
+        u = fit(sample(p, *places(f[:, :2] / s)), sample(q, *places(f[:, 2:] / s)), inside, t, limit / s) * s
+        if s == 1:  # one map for the last two steps
+            u = u + sample(steps.pop()[0], *(v / 2 for v in centres(u)))
+        steps.append((u, 4 * s))
+    return added(*centres(x))
 
 
 class Block(nn.Module):
@@ -134,16 +182,22 @@ class RIFE(nn.Module):
                 read = (*moved, t, made[:, 4:])
         return out
 
-    def forward(self, first, second, t=0.5, level='720/4'):
-        """The picture at the time t between `first` (0) and `second` (1): RGB, [1, 3, H, W], 0 to 1"""
+    def forward(self, first, second, t=0.5, level='720/4', refine=True):
+        """The picture at the time t between `first` (0) and `second` (1): RGB, [1, 3, H, W], 0 to 1.
+        `refine`: the motion is corrected on the full frames"""
         h, w = size = first.shape[2:]
         nh, nw = picture = self.picture_size(h, w, level)
         last = int(level.split('/')[1])
         luma = first.new_tensor(LUMA).view(1, 3, 1, 1)
-        x, y = (reduce((v * luma).sum(1, keepdim=True), picture) for v in (first, second))
-        made = self.motion(x, y, t, last)
+        x, y = ((v * luma).sum(1, keepdim=True) for v in (first, second))
+        made = self.motion(reduce(x, picture), reduce(y, picture), t, last)
         flow = sum(resize(m[:, :4], size) * block.scale for m, block in zip(made, self.block, strict=False))
-        flow = flow * flow.new_tensor((w / nw, h / nh) * 2).view(1, 4, 1, 1)
+        scale = flow.new_tensor((w / nw, h / nh) * 2).view(1, 4, 1, 1)
+        flow = flow * scale
+        if refine:
+            maps = [(m[:, :4], block.scale) for m, block in zip(made, self.block, strict=False)]
+            at = lambda c, r: scale * sum(sample(m, c * (m.shape[3] / w), r * (m.shape[2] / h)) * s for m, s in maps)
+            flow = flow + correction(at, x, y, t, coarse=torch.sym_min(5 * h // (9 * nh), 1))
         weight = resize(made[-1][:, 4:5], size).sigmoid()
         a, b = (sample_spline(spline(v), *places(f)) for v, f in ((first, flow[:, :2]), (second, flow[:, 2:])))
         return a * weight + b * (1 - weight)
