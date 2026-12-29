@@ -1,0 +1,11 @@
+__pycache__/
+.venv/
+.env
+*.pkl
+*.onnx
+*.tflite
+uv.lock
+/training/runs/
+/training/logs/
+/training/data/
+/training/.torch/

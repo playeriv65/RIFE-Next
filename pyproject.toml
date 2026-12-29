@@ -1,0 +1,26 @@
+[project]
+name = "rife-lite-finetuned"
+version = "0"
+requires-python = ">=3.11"
+dependencies = ["numpy", "pillow", "safetensors", "torch>=2.6"]
+
+[dependency-groups]
+convert = ["litert-torch==0.12.0", "onnx>=1.17", "onnxscript>=0.5"]
+dev = ["gguf>=0.17", "onnxruntime>=1.22", "pytest", "ruff"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 140
+extend-exclude = ["training"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+ignore = ["E402", "E501", "E731", "SIM108", "SIM905"]
+
+[tool.ruff.format]
+quote-style = "single"
