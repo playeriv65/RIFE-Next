@@ -60,19 +60,42 @@ python tools/to_onnx.py 720/4 rife-2560x1440-720-4.onnx --size 2560x1440
 
 ## LiteRT
 
-用于 Android。一个文件对应一种画面尺寸和一个档位，[Release](https://github.com/playeriv65/RIFE-Next/releases/latest) 里有 1024x576 和 1920x1080，各有 `720/3` 和 `720/4`。全部算子都在 GPU 上运行。在 OnePlus 15（骁龙 8 Elite Gen 5）上补一张画面的时间，2026-12-29 测，包含画面传到 GPU 和传回，不包含 Android Bitmap 的转换：
+用于 Android，在 GPU 上运行。[Release](https://github.com/playeriv65/RIFE-Next/releases/latest) 里有：
 
-| | `720/3` | `720/4` |
+- `rife-any-all-3.tflite`、`rife-any-all-4.tflite`：任意画面尺寸，分别算四个和五个模块，网络看全部行数。
+- `rife-1920x1080-720-3.tflite`、`rife-1920x1080-720-4.tflite`：只用于这个尺寸，网络看 720 行。
+
+在 OnePlus 15（骁龙 8 Elite Gen 5）上补一张画面的时间，2026-12-29 测，32 位浮点，全部算子在 GPU 上，不包含画面的拷贝：
+
+| | 四个模块 | 五个模块 |
 |---|---:|---:|
-| 1024x576 | 196 ms | 252 ms |
-| 1920x1080 | 417 ms | 511 ms |
+| `any`，853x479 | 90 ms | 97 ms |
+| `any`，1024x576 | 172 ms | 168 ms |
+| `1920x1080`，720 行 | 393 ms | 452 ms |
+
+**任意尺寸。** 文件本身是 1024x576。换尺寸时，在加载之前改掉文件里的一些数字，改哪些由文件末尾的一张表给出。Kotlin 写法：
+
+```kotlin
+fun resized(file: ByteArray, width: Int, height: Int): ByteArray {
+    val numbers = ByteBuffer.wrap(file.copyOf()).order(ByteOrder.LITTLE_ENDIAN)
+    val sizes = intArrayOf(width, height, (width + 127) / 128 * 128, (height + 127) / 128 * 128)
+    val end = file.size - 4
+    for (row in end - 16 * numbers.getInt(end) until end step 16) {
+        val (at, of, shift, more) = List(4) { numbers.getInt(row + 4 * it) }
+        numbers.putInt(at, (sizes[of] shr shift) + more)
+    }
+    return numbers.array()
+}
+```
+
+把结果写成文件，再当作模型打开。在上面这台手机上，换一次尺寸约需 2 秒。Python 写法：`python tools/resize_litert.py rife-any-all-3.tflite 853x480 out.tflite`。`resizeInput` 不能用，因为 LiteRT 不知道 `Resampler` 输出的尺寸。
 
 - 输入依次是第一张画面、第二张画面（[1, H, W, 3]，RGB，0 到 1）和时刻（[1, 1, 1, 1]），输出 [1, H, W, 3]。
 - **GPU 要设成 32 位浮点**：`setPrecisionLossAllowed(false)`，新接口是精度 FP32。16 位存不下像素的位置，新画面会明显出错。
-- 名字带 `-cpu` 的文件给 CPU 用。其他文件用到 `Resampler`，这个算子只有 LiteRT 的 GPU delegate 才有。
+- 名字带 `-cpu` 的文件给 CPU 用，只有一种尺寸。其他文件用到 `Resampler`，这个算子只有 LiteRT 的 GPU delegate 才有。
 - 这些文件没有最后一次运动修正（见下文），因为 delegate 缺少其中两个算子。
 
-转换其他尺寸或档位：
+转换成其他尺寸，并让网络看更少的行数：
 
 ```
 pip install litert-torch==0.12.0

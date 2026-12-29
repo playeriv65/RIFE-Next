@@ -18,6 +18,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / 'tools'), str(ROOT / 'training')]
 import from_training
 import to_litert
 import to_onnx
+from resize_litert import resized
 
 import rife
 
@@ -128,39 +129,47 @@ def test_onnx_of_one_size(net, tmp_path):
     assert largest_difference(session.run(None, inputs)[0], net(first, second, 0.2, '720/4')) < 1e-3
 
 
-@pytest.fixture
-def restored():
-    kept = rife.sample, rife.spline, rife.reduce
-    yield
-    rife.sample, rife.spline, rife.reduce = kept
-
-
-@pytest.mark.parametrize('level', ['all/3', 'all/4'])
-def test_litert(net, tmp_path, level, restored):
-    """The file for the CPU is computed; that for the GPU has the same graph with another operator for the samples"""
-    pytest.importorskip('litert_torch')
+def litert(path):
     from ai_edge_litert.interpreter import Interpreter
 
-    first, second = pictures(256, 384)
+    return Interpreter(str(path))
+
+
+@pytest.mark.parametrize('level, size', [('all/3', (250, 370)), ('all/4', (256, 384)), ('360/3', (720, 480))])
+def test_litert(net, tmp_path, level, size):
+    """The file for the processor is computed; that for the GPU has the same graph with another operator for the samples"""
+    pytest.importorskip('litert_torch')
+    first, second = pictures(*size)
     want = rounded(net)(first, second, 0.4, level, refine=False).permute(0, 2, 3, 1)
-    to_litert.convert(net, 256, 384, level, tmp_path / 'cpu.tflite', cpu=True)
-    cpu = Interpreter(str(tmp_path / 'cpu.tflite'))
+    to_litert.convert_one(net, size[::-1], level, tmp_path / 'cpu.tflite', cpu=True)
+    cpu = litert(tmp_path / 'cpu.tflite')
     cpu.allocate_tensors()
     values = [first.permute(0, 2, 3, 1).numpy(), second.permute(0, 2, 3, 1).numpy(), np.full((1, 1, 1, 1), 0.4, np.float32)]
     for place, value in zip(sorted(cpu.get_input_details(), key=lambda d: d['name']), values, strict=True):
         cpu.set_tensor(place['index'], value)
     cpu.invoke()
+    assert 'BATCH_MATMUL' not in {op['op_name'] for op in cpu._get_ops_details()}  # the delegate does not take it
     assert largest_difference(cpu.get_tensor(cpu.get_output_details()[0]['index']), want) < 1e-3
 
-    to_litert.convert(net, 256, 384, level, tmp_path / 'gpu.tflite')
-    gpu = Interpreter(str(tmp_path / 'gpu.tflite'))
+
+def test_litert_of_any_size(net, tmp_path):
+    """With another size set it is, byte for byte, the file that is made for that size"""
+    pytest.importorskip('litert_torch')
+    to_litert.convert_any(net, 'all/3', tmp_path / 'any.tflite')
+    to_litert.convert_one(net, (854, 482), 'all/3', tmp_path / 'one.tflite')
+    one = (tmp_path / 'one.tflite').read_bytes()
+    made = resized((tmp_path / 'any.tflite').read_bytes(), 854, 482)
+    assert made[: len(one)] == one and len(made) < len(one) + 40000
+    gpu = litert(tmp_path / 'any.tflite')
     used = {op['op_name'] for op in gpu._get_ops_details()}
     assert 'Resampler' in used and used <= TAKEN_BY_THE_GPU
     assert max(len(t['shape']) for t in gpu.get_tensor_details()) == 4
+    assert list(gpu.get_input_details()[0]['shape']) == [1, 576, 1024, 3]
 
 
 # Of the operators in tflite/delegates/gpu/common/model_builder.cc of LiteRT those that the files use
 TAKEN_BY_THE_GPU = set(
-    'ADD CONCATENATION CONV_2D DEPTHWISE_CONV_2D DEQUANTIZE DIV FLOOR FULLY_CONNECTED LEAKY_RELU LOGISTIC MAXIMUM MINIMUM MUL PAD RELU_0_TO_1 '
+    'ADD AVERAGE_POOL_2D CONCATENATION CONV_2D CUMSUM DEPTHWISE_CONV_2D DEPTH_TO_SPACE DEQUANTIZE DIV FLOOR FULLY_CONNECTED LEAKY_RELU '
+    'LOGISTIC MAXIMUM MINIMUM MUL PAD REDUCE_MAX RELU_0_TO_1 '
     'RESHAPE RESIZE_BILINEAR Resampler SLICE STRIDED_SLICE SUB SUM TRANSPOSE TRANSPOSE_CONV'.split()
 )

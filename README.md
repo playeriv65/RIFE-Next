@@ -60,19 +60,42 @@ python tools/to_onnx.py 720/4 rife-2560x1440-720-4.onnx --size 2560x1440
 
 ## LiteRT
 
-For Android. One file has one picture size and one level. The [release](https://github.com/playeriv65/RIFE-Next/releases/latest) has 1024x576 and 1920x1080, each at `720/3` and `720/4`. All operators run on the GPU. One new frame on a OnePlus 15 (Snapdragon 8 Elite Gen 5), 2026-12-29, with the copies to the GPU and back, without converting Android bitmaps:
+For Android, on the GPU. The [release](https://github.com/playeriv65/RIFE-Next/releases/latest) has
 
-| | `720/3` | `720/4` |
+- `rife-any-all-3.tflite` and `rife-any-all-4.tflite` for frames of any size: four or five blocks, the network sees all lines.
+- `rife-1920x1080-720-3.tflite` and `rife-1920x1080-720-4.tflite` for that size only; the network sees 720 lines.
+
+One new frame on a OnePlus 15 (Snapdragon 8 Elite Gen 5), 2026-12-29, 32-bit floats, all operators on the GPU, without the copies of the pictures:
+
+| | four blocks | five blocks |
 |---|---:|---:|
-| 1024x576 | 196 ms | 252 ms |
-| 1920x1080 | 417 ms | 511 ms |
+| `any`, 853x479 | 90 ms | 97 ms |
+| `any`, 1024x576 | 172 ms | 168 ms |
+| `1920x1080`, 720 lines | 393 ms | 452 ms |
+
+**Any size.** The files have 1024x576. For another size a few numbers in them have to be changed before they are loaded; a table at the end of the file says which. In Kotlin:
+
+```kotlin
+fun resized(file: ByteArray, width: Int, height: Int): ByteArray {
+    val numbers = ByteBuffer.wrap(file.copyOf()).order(ByteOrder.LITTLE_ENDIAN)
+    val sizes = intArrayOf(width, height, (width + 127) / 128 * 128, (height + 127) / 128 * 128)
+    val end = file.size - 4
+    for (row in end - 16 * numbers.getInt(end) until end step 16) {
+        val (at, of, shift, more) = List(4) { numbers.getInt(row + 4 * it) }
+        numbers.putInt(at, (sizes[of] shr shift) + more)
+    }
+    return numbers.array()
+}
+```
+
+Write the result to a file and open that as the model. After a change of size this takes about 2 seconds on the phone above. In Python: `python tools/resize_litert.py rife-any-all-3.tflite 853x480 out.tflite`. `resizeInput` does not work, because LiteRT does not know the size of what `Resampler` returns.
 
 - Inputs: the first picture, the second ([1, H, W, 3], RGB, 0 to 1) and the time ([1, 1, 1, 1]). Output: [1, H, W, 3].
 - **Ask the GPU for 32-bit floats**: `setPrecisionLossAllowed(false)`, in the newer interface precision FP32. 16 bits cannot hold the places of the pixels, and the new frame gets visibly wrong.
-- Files ending in `-cpu` are for the processor. The others use `Resampler`, an operator that only LiteRT's GPU delegate has.
+- Files ending in `-cpu` are for the processor and have one size. The others use `Resampler`, an operator that only LiteRT's GPU delegate has.
 - These files leave out the last correction of the motion (below), for which the delegate lacks two operators.
 
-Another size or level:
+Fewer lines at another size:
 
 ```
 pip install litert-torch==0.12.0

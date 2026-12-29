@@ -57,19 +57,19 @@ def spline(x):
     return F.conv2d(F.pad(x, (0, 0, 4, 4), mode='replicate'), taps.view(1, 1, 9, 1).expand(c, 1, 9, 1), groups=c)
 
 
+def pairs(p):
+    """Along one axis: the two bilinear samples, weight and place, that read the four pixels of a cubic B-spline at p, counted from the first centre"""
+    i = p.floor()
+    f = p - i
+    g = 1 - f
+    far = f * f * f / 6 + 2 / 3 - g * g + g * g * g / 2  # weight of the pixels i + 1 and i + 2
+    near = 1 - far
+    return (near, i - 0.5 + (2 / 3 - f * f + f * f * f / 2) / near), (far, i + 1.5 + f * f * f / 6 / far)
+
+
 def sample_spline(x, column, row):
     """The B-spline on x: 4 x 4 pixels, read as four bilinear samples"""
-
-    def pairs(p, n):
-        p = p.clamp(0.5, n - 0.5) - 0.5
-        i = p.floor()
-        f = p - i
-        g = 1 - f
-        far = f * f * f / 6 + 2 / 3 - g * g + g * g * g / 2  # weight of the pixels i + 1 and i + 2
-        near = 1 - far
-        return (near, i - 0.5 + (2 / 3 - f * f + f * f * f / 2) / near), (far, i + 1.5 + f * f * f / 6 / far)
-
-    columns, rows = pairs(column, x.shape[3]), pairs(row, x.shape[2])
+    columns, rows = (pairs(p.clamp(0.5, n - 0.5) - 0.5) for p, n in ((column, x.shape[3]), (row, x.shape[2])))
     return sum(v * w * sample(x, c, r) for v, r in rows for w, c in columns).clamp(0, 1)
 
 
