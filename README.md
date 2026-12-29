@@ -8,18 +8,18 @@ RIFE-Next is a faster and more flexible [RIFE](https://github.com/hzwer/Practica
 
 <sub>Left the original, right with new frames (`720/4`). [Tears of Steel](https://mango.blender.org), (CC) Blender Foundation | mango.blender.org, [CC BY 3.0](https://creativecommons.org/licenses/by/3.0/), cut and reduced.</sub>
 
-One new frame at 1080p, in ms:
+One new frame at 1080p: ms on three devices, and LPIPS, a measure of visible errors. Lower is better; in brackets the difference to RIFE 4.25 lite over 4237 pairs of frames ([docs/quality.md](docs/quality.md)):
 
-| | lines seen | blocks run | Quadro RTX 6000 (2018) | Radeon 780M, laptop | OnePlus 15, phone |
-|---|---:|---:|---:|---:|---:|
-| RIFE 4.25 lite | all | 5 | 2.60 | | |
-| RIFE-Next `all/4` | all | 5 | 2.15 | 11.1 | 14.6 |
-| RIFE-Next `720/4`, the default | 720 | 5 | 1.41 | 6.2 | 8.3 |
-| RIFE-Next `720/3` | 720 | 4 | 1.02 | 3.9 | 6.0 |
-| RIFE-Next `480/3` | 480 | 4 | 0.85 | 2.9 | 4.6 |
-| RIFE-Next `360/3` | 360 | 4 | 0.73 | 2.6 | 3.8 |
+| | lines seen | blocks run | Quadro RTX 6000 (2018) | Radeon 780M, laptop | OnePlus 15, phone | LPIPS |
+|---|---:|---:|---:|---:|---:|---:|
+| RIFE 4.25 lite | all | 5 | 2.60 | 14.2 | | 0.0426 |
+| RIFE-Next `all/4` | all | 5 | 2.15 | 11.1 | 14.6 | 0.0395 (−7.4%) |
+| RIFE-Next `720/4`, the default | 720 | 5 | 1.41 | 6.2 | 8.3 | 0.0396 (−7.1%) |
+| RIFE-Next `720/3` | 720 | 4 | 1.02 | 3.9 | 6.0 | 0.0401 (−5.9%) |
+| RIFE-Next `480/3` | 480 | 4 | 0.85 | 2.9 | 4.6 | 0.0409 (−4.1%) |
+| RIFE-Next `360/3` | 360 | 4 | 0.73 | 2.6 | 3.8 | 0.0416 (−2.5%) |
 
-All rows were measured with [rife.cpp](https://github.com/playeriv65/rife.cpp), our C++ engine, which has this model built in ([details](https://github.com/playeriv65/rife.cpp/blob/main/docs/vulkan.md#one-new-frame-end-to-end-2026-12-28)). With PyTorch, RIFE 4.25 lite takes 16.6 ms on the same Quadro.
+All times were measured with [rife.cpp](https://github.com/playeriv65/rife.cpp), our C++ engine, which has this model built in ([details](https://github.com/playeriv65/rife.cpp/blob/main/docs/vulkan.md#one-new-frame-end-to-end-2026-12-28)). With PyTorch, RIFE 4.25 lite takes 16.6 ms on the same Quadro.
 
 ## Levels
 

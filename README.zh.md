@@ -8,24 +8,24 @@ RIFE-Next 是更快、更灵活的 [RIFE](https://github.com/hzwer/Practical-RIF
 
 <sub>左边是原片，右边补了帧（`720/4`）。[Tears of Steel](https://mango.blender.org)，(CC) Blender Foundation | mango.blender.org，[CC BY 3.0](https://creativecommons.org/licenses/by/3.0/)，经过裁剪和缩小。</sub>
 
-补一张 1080p 画面的时间，单位 ms：
+补一张 1080p 画面：三台设备上的时间，单位 ms；以及 LPIPS，衡量看得见的误差，越低越好，括号里是和 RIFE 4.25 lite 的差距，共 4237 对画面（[docs/quality.zh.md](docs/quality.zh.md)）：
 
-| | 网络看的行数 | 计算的模块数 | Quadro RTX 6000（2018） | Radeon 780M，笔记本 | OnePlus 15，手机 |
-|---|---:|---:|---:|---:|---:|
-| RIFE 4.25 lite | 全部 | 5 | 2.60 | | |
-| RIFE-Next `all/4` | 全部 | 5 | 2.15 | 11.1 | 14.6 |
-| RIFE-Next `720/4`，默认 | 720 | 5 | 1.41 | 6.2 | 8.3 |
-| RIFE-Next `720/3` | 720 | 4 | 1.02 | 3.9 | 6.0 |
-| RIFE-Next `480/3` | 480 | 4 | 0.85 | 2.9 | 4.6 |
-| RIFE-Next `360/3` | 360 | 4 | 0.73 | 2.6 | 3.8 |
+| | 网络看的行数 | 计算的模块数 | Quadro RTX 6000（2018） | Radeon 780M，笔记本 | OnePlus 15，手机 | LPIPS |
+|---|---:|---:|---:|---:|---:|---:|
+| RIFE 4.25 lite | 全部 | 5 | 2.60 | 14.2 | | 0.0426 |
+| RIFE-Next `all/4` | 全部 | 5 | 2.15 | 11.1 | 14.6 | 0.0395 (−7.4%) |
+| RIFE-Next `720/4`，默认 | 720 | 5 | 1.41 | 6.2 | 8.3 | 0.0396 (−7.1%) |
+| RIFE-Next `720/3` | 720 | 4 | 1.02 | 3.9 | 6.0 | 0.0401 (−5.9%) |
+| RIFE-Next `480/3` | 480 | 4 | 0.85 | 2.9 | 4.6 | 0.0409 (−4.1%) |
+| RIFE-Next `360/3` | 360 | 4 | 0.73 | 2.6 | 3.8 | 0.0416 (−2.5%) |
 
-全部用我们的 C++ 引擎 [rife.cpp](https://github.com/playeriv65/rife.cpp) 测得，它自带这个模型（[测量方法](https://github.com/playeriv65/rife.cpp/blob/main/docs/vulkan.md#one-new-frame-end-to-end-2026-12-28)）。同一张 Quadro 上，用 PyTorch 运行 RIFE 4.25 lite 要 16.6 ms。
+时间全部用我们的 C++ 引擎 [rife.cpp](https://github.com/playeriv65/rife.cpp) 测得，它自带这个模型（[测量方法](https://github.com/playeriv65/rife.cpp/blob/main/docs/vulkan.md#one-new-frame-end-to-end-2026-12-28)）。同一张 Quadro 上，用 PyTorch 运行 RIFE 4.25 lite 要 16.6 ms。
 
 ## 档位
 
 `720/3` 的意思是：网络最多看 720 行的画面，算四个模块。代码里模块从 0 数起，所以写成 3；`720/4` 就是五个模块都算。新画面始终是原尺寸，因为像素取自前后两张原图。
 
-超过 1080 行的画面还有 `1080/3` 和 `1080/4`。1080p 下 `all/4` 看起来不比 `720/4` 好；4K 下从 `480/3` 到 `1080/4`，LPIPS 和 `all/4` 相差都在 3% 以内：[docs/quality.md](docs/quality.md)。
+超过 1080 行的画面还有 `1080/3` 和 `1080/4`。1080p 下 `all/4` 看起来不比 `720/4` 好；4K 下从 `480/3` 到 `1080/4`，LPIPS 和 `all/4` 相差都在 3% 以内：[docs/quality.zh.md](docs/quality.zh.md)。
 
 ## PyTorch
 
