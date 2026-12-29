@@ -11,6 +11,7 @@ from model.trainer import read_weights
 from scripts import fold_luma
 
 SCALE = (32, 16, 8, 4, 1)
+LUMA = 'configs/recipe_v4.25.lite.luma_input.toml'
 
 
 @pytest.fixture(scope='module')
@@ -18,10 +19,10 @@ def nets(tmp_path_factory):
     """(RGB network, luma network loaded from the folded file), random weights."""
     torch.manual_seed(0)
     rgb = build_flownet(load_recipe('configs/recipe_v4.25.lite.toml')).eval()
-    luma = build_flownet(load_recipe('configs/recipe_v4.25.lite.luma_input.toml')).eval()
+    luma = build_flownet(load_recipe(LUMA)).eval()
     source, out = (tmp_path_factory.mktemp('fold') / n for n in ('rgb.pkl', 'luma.pkl'))
     torch.save({'module.' + k: v for k, v in rgb.state_dict().items()}, source)
-    argv, sys.argv = sys.argv, ['fold_luma.py', str(source), str(out)]
+    argv, sys.argv = sys.argv, ['fold_luma.py', str(source), str(out), '--recipe', LUMA]
     try:
         fold_luma.main()
     finally:

@@ -1,6 +1,6 @@
 # Parameters of the training-data conversion (scripts/data/build.py). Paths are not set here:
-# RIFE_SRC_ROOT (vfi_bench), RIFE_EVAL_ROOT (ATD-12K under datasets/) and RIFE_TRAIN_ROOT (output)
-# come from the environment or .env.
+# RIFE_SRC_ROOT (the downloaded datasets), RIFE_EVAL_ROOT (ATD-12K under datasets/) and RIFE_TRAIN_ROOT (output)
+# come from the environment.
 
 [common]
 seed = 0

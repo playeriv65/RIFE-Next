@@ -107,6 +107,7 @@ def test_bspline9_equals_the_reference_sampler(dtype, atol):
 def test_bspline9_interpolates():
     """At whole pixels the frame comes back up to the cut of the prefilter (away from the replicated border), constant frames
     exactly."""
+    torch.manual_seed(0)
     x = torch.nn.functional.avg_pool2d(torch.rand(1, 3, 26, 34), 3, 1)
     still = torch.zeros(1, 2, 24, 32)
     inner = (..., slice(4, -4), slice(4, -4))

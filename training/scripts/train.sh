@@ -1,5 +1,5 @@
 #!/bin/bash
-# Launch Practical-RIFE training with torchrun on one machine.
+# Start the training with torchrun on one machine.
 # Usage: GPUS=0,1,2,3 NUMA_NODE=0 [RUN_NAME=name] scripts/train.sh [train.py args...]
 # NUMA_NODE binds every rank to one node; NUMA_NODES=0,0,0,0,1,1,1,1 binds rank i to the i-th node (GPUs on two nodes).
 # Checkpoints, flownet.pkl, tensorboard, train.jsonl and eval.jsonl go to $RIFE_RUN_ROOT/<run>; stdout to logs/<run>.log.

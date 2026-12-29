@@ -39,10 +39,12 @@ def test_epoch_default_and_legacy_resume_budget(tmp_path, monkeypatch):
     from train import DEFAULT_EPOCHS, parse_args
 
     command = ['train.py', '--train_root', str(tmp_path), '--log_dir', str(tmp_path)]
-    monkeypatch.setattr(sys, 'argv', [*command, '--config', 'configs/train_vimeo_atd_adobe.toml'])
+    monkeypatch.setattr(sys, 'argv', command)
     args = parse_args()
-    assert (args.epoch, args.review_interval, args.steps) == (DEFAULT_EPOCHS, 5, None)
-    monkeypatch.setattr(sys, 'argv', [*command, '--config', 'configs/scratch_vimeo_atd_adobe.toml'])
+    assert (args.epoch, args.steps) == (DEFAULT_EPOCHS, None)
+    config = tmp_path / 'run.toml'
+    config.write_text('epoch = 150')
+    monkeypatch.setattr(sys, 'argv', [*command, '--config', str(config)])
     assert parse_args().epoch == 150
     (tmp_path / 'checkpoints').mkdir()
     (tmp_path / 'checkpoints/latest').write_text('step_00001000')

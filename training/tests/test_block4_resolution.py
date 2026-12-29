@@ -23,7 +23,6 @@ CONFIGS = Path(__file__).resolve().parents[1] / 'configs'
 FULL = CONFIGS / 'recipe_v4.25.lite.luma_input.bspline9.toml'
 QUARTER = CONFIGS / 'recipe_v4.25.lite.luma_input.bspline9.block4_out4.toml'
 LUMA_ONLY = CONFIGS / 'recipe_v4.25.lite.luma_input.bspline9.block4_luma_only.toml'
-DEPTH4 = CONFIGS / 'recipe_v4.25.lite.luma_input.bspline9.block4_luma_only.depth4.toml'
 SCALE = (8, 4, 4, 2, 1)
 
 
@@ -34,9 +33,14 @@ def small(path, **arch):
     return build_flownet(recipe)
 
 
+def shallow():
+    """4 ResConvs in block 4"""
+    return small(LUMA_ONLY, depths=[8, 8, 8, 8, 4])
+
+
 def converted(path, keep=None):
     """The network of `path` and the full-resolution one it is converted from."""
-    net, full = small(path), small(FULL)
+    net, full = shallow() if keep else small(path), small(FULL)
     net.load_state_dict(convert(full.state_dict(), net.state_dict(), keep)[0], strict=True)
     return net, full
 
@@ -94,7 +98,7 @@ def test_half_resolution_warp():
     torch.testing.assert_close(warp_half_resolution(ramp, flow)[inner], warp(wide, flow)[inner])
 
 
-@pytest.mark.parametrize(('path', 'keep'), [(LUMA_ONLY, None), (DEPTH4, (4, [0, 2, 3, 6]))])
+@pytest.mark.parametrize(('path', 'keep'), [(LUMA_ONLY, None), (LUMA_ONLY, (4, [0, 2, 3, 6]))])
 def test_converted_network_trains(path, keep):
     net, full = converted(path, keep)
     x = torch.rand(1, 9, 64, 64)
@@ -112,7 +116,7 @@ def test_converted_network_trains(path, keep):
 
 
 def test_taken_over_tensors_keep_their_optimizer_state():
-    net, full = small(DEPTH4), small(FULL)
+    net, full = shallow(), small(FULL)
     optimizer = torch.optim.AdamW(full.parameters(), lr=1e-3)
     for p in full.parameters():
         p.grad = torch.rand_like(p)
@@ -144,7 +148,7 @@ def test_conversion_refuses_what_it_has_no_rule_for():
             'block0.conv0.0.0.weight': torch.zeros(1, 1, 3, 3)
         })  # fmt: skip
     with pytest.raises(ValueError, match='no such parameters'):
-        convert(full, small(DEPTH4).state_dict())
+        convert(full, shallow().state_dict())
 
 
 def test_ema_encoder_is_converted_too():

@@ -37,7 +37,7 @@ class _GramFp16(torch.autograd.Function):
 class FastVGGPerceptualLoss(VGGPerceptualLoss):
     """`VGGPerceptualLoss` with the frozen VGG stored in fp16 and channels_last once (tensor-core convolutions, no per-call
     weight casts or NCHW <-> NHWC copies) and the Gram matrix on tensor cores (`_GramFp16`). Needs fp16 tensor cores
-    (Turing or newer); differences from the fp32 loss are at the fp16 noise floor (docs/train_speed.md)."""
+    (Turing or newer); differences from the fp32 loss are at the fp16 noise floor."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

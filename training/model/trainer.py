@@ -7,8 +7,6 @@ import torch
 from torch.optim import AdamW
 
 from model.factory import build_encoder, build_flownet
-from model.milo import MILOLoss
-from model.perceptual import build_perceptual
 from model.ssim import SSIM
 from model.vgg import VGGPerceptualLoss
 
@@ -77,16 +75,15 @@ class Trainer:
         for module in (self.ema_flownet, self.ema_encoder):
             module.requires_grad_(False)
         self.ssim = SSIM(loss['ssim_window'], loss['ssim_stride']).to(self.device)
-        self.milo = MILOLoss(loss['milo'], self.device) if 'milo' in loss else None
-        if self.milo is None:
-            self.vgg = self.build_perceptual(loss).to(self.device)
+        self.vgg = self.vgg_class(loss['vgg_indices'], loss['vgg_weights']).to(self.device)
         self.sync_ema()
         self.window_stats = None
         accelerator.register_for_checkpointing(self.ema_flownet, self.ema_encoder)
         # The loss arithmetic is dozens of small element-wise kernels; compiled it fuses into a few (same values up to
-        # fp32 rounding). Evaluation, CPU and the MILO loss (CUDA-graph scorer) keep the eager `losses`.
-        compiled = self.device.type == 'cuda' and self.milo is None
-        self.losses_train = torch.compile(self.losses) if compiled else self.losses
+        # fp32 rounding). Evaluation and CPU keep the eager `losses`.
+        self.losses_train = (
+            torch.compile(self.losses) if self.device.type == 'cuda' else self.losses
+        )
         self.ema_params = (
             [*self.ema_encoder.parameters(), *self.ema_flownet.parameters()],
             [*self.student.encode.parameters(), *self.student.parameters()],
@@ -95,12 +92,6 @@ class Trainer:
     @staticmethod
     def build_optimizer(parameters, weight_decay):
         return FusedAdamW(parameters, lr=1e-6, weight_decay=weight_decay)
-
-    @classmethod
-    def build_perceptual(cls, loss):
-        """The loss module of `[loss.perceptual]`, by default VGG19 feature L1 + Gram with `vgg_weights`."""
-        options = loss.get('perceptual', {'kind': 'vgg19'})
-        return build_perceptual(options, loss['vgg_indices'], loss['vgg_weights'], cls.vgg_class)
 
     @property
     def student(self):
@@ -158,24 +149,17 @@ class Trainer:
         blocks = [*auxiliary, len(out.merged) - 1]
         if len(set(blocks)) != len(blocks) or any(i < 0 or i >= len(out.merged) for i in blocks):
             raise ValueError(f'invalid auxiliary perceptual blocks {auxiliary}')
-        if 'milo' in cfg:
-            scores = self.milo([out.merged[i] for i in blocks], gt)
-            perceptual = dict(zip(blocks, scores))
-            final_terms = {'loss_milo': scores[-1]}
-            feature_loss = scores[-1] + loss_encode
+        perceptual = {}
+        if auxiliary:
+            reference = self.vgg.reference(gt)
+            (vgg, gram), *aux = self.vgg.compare_many(
+                [out.merged[-1], *(out.merged[i] for i in auxiliary)], reference
+            )
+            for i, terms in zip(auxiliary, aux):
+                perceptual[i] = sum(terms)
         else:
-            perceptual = {}
-            if auxiliary:
-                reference = self.vgg.reference(gt)
-                (vgg, gram), *aux = self.vgg.compare_many(
-                    [out.merged[-1], *(out.merged[i] for i in auxiliary)], reference
-                )
-                for i, terms in zip(auxiliary, aux):
-                    perceptual[i] = sum(terms)
-            else:
-                vgg, gram = self.vgg(out.merged[-1], gt)
-            final_terms = {'loss_vgg': vgg, 'loss_gram': gram}
-            feature_loss = vgg + loss_encode + gram
+            vgg, gram = self.vgg(out.merged[-1], gt)
+        feature_loss = vgg + loss_encode + gram
         loss_ssim = -self.ssim(out.merged[-1], gt) * cfg['ssim_weight']
         aux_terms = {}
         for i in auxiliary:
@@ -191,7 +175,8 @@ class Trainer:
             'loss_l1': loss_l1,
             'loss_tea': loss_tea,
             'loss_encode': loss_encode,
-            **final_terms,
+            'loss_vgg': vgg,
+            'loss_gram': gram,
             'loss_cons': loss_cons,
             'loss_time': out.loss_time,
             'loss_ssim': loss_ssim,

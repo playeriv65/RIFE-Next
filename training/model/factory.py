@@ -4,8 +4,7 @@ from model.flownet import Encoder, FlowNetCascade
 
 
 def build_flownet(recipe):
-    """`FlowNetCascade` with the options of the recipe's `[arch]` table. A key that it does not have is an error, so a run of a removed
-    architecture cannot be read as another network: docs/experiment_log.md names the last commit with its code."""
+    """`FlowNetCascade` with the options of the recipe's `[arch]` table. A key that it does not have is an error."""
     arch = recipe['arch']
     for key in ('luma_input', 'area_downsample', 'block4_image_stem', 'output_correction'):
         if not isinstance(arch.get(key, False), bool):

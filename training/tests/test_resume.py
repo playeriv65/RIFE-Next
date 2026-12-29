@@ -15,10 +15,10 @@ from train import validation_generator
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TRAIN_SCRIPT = os.path.join(ROOT, 'train.py')
-# (recipe, crop = val size): the full 4.25 graph on 64 px crops, E1 with the 4.25.lite pyramid (largest scale 32) on 128 px crops
+# (recipe, crop = val size): the full 4.25 graph on 64 px crops, the published model's recipe (largest scale 32) on 128 px crops
 CASES = [
     ('recipe_v4.25.toml', 64),
-    ('recipe_v4.25.lite.luma_input.depth4_dil1232.toml', 128),
+    ('recipe_v4.25.lite.luma_input.bspline9.block4_luma_only.aux_weight1.toml', 128),
 ]
 
 
@@ -65,8 +65,6 @@ def command(train_root, policies, log_dir, recipe, size):
         'OMP_NUM_THREADS': '2',
         'PYTHONUNBUFFERED': '1',
         'RIFE_TRAIN_ROOT': train_root,
-        'RIFE_REVIEW_FIXTURE': '',
-        'RIFE_REVIEW_PUBLISH_COMMAND': '',
     }
     cmd = [
         sys.executable,
@@ -156,32 +154,6 @@ def test_steps_option_fixes_total_steps(tmp_path):
     policies = make_root(train_root, crop=size)
     log_dir = str(tmp_path / 'run')
     cmd, env = command(train_root, policies, log_dir, recipe, size)
-    from PIL import Image
-
-    fixture = tmp_path / 'fixture'
-    folder = fixture / 'frames' / 'val'
-    folder.mkdir(parents=True)
-    for i in range(3):
-        with Image.open(tmp_path / 'data' / 'vimeo_triplet' / 's011' / f'{i:05}.png') as src:
-            src.crop((0, 0, size, size)).save(folder / f'{i}-gt.webp', lossless=True)
-    (fixture / 'manifest.json').write_text(
-        json.dumps(
-            {
-                'width': size,
-                'height': size,
-                'clips': [
-                    {
-                        'id': 'val',
-                        'first': 0,
-                        'pairs': 1,
-                        'crop': [0, 0],
-                        'source_size': list(src.size),
-                    }
-                ],
-            }
-        )
-    )
-    env['RIFE_REVIEW_FIXTURE'] = str(fixture)
     env['RIFE_EMA_HISTORY_ROOT'] = str(tmp_path / 'archive')
     steps = 5
     subprocess.run(
@@ -197,10 +169,6 @@ def test_steps_option_fixes_total_steps(tmp_path):
     assert len(exports) == last + 1
     assert exports[-1].name == f'epoch_{last + 1:04d}_step_{steps:08d}.pkl'
     assert exports[-1].read_bytes() == (tmp_path / 'run' / 'flownet.pkl').read_bytes()
-    history = tmp_path / 'run' / 'review'
-    assert sorted(p.name for p in history.glob('epoch-*')) == ['epoch-0', f'epoch-{last + 1}']
-    saved = json.loads((history / f'epoch-{last + 1}' / 'manifest.json').read_text())
-    assert saved['step'] == steps and saved['blocks'] == [2, 3, 4]
     recipe_dict = load_recipe(os.path.join(ROOT, 'configs', recipe))
     assert train[steps]['lr'] == learning_rate(recipe_dict, steps - 1, steps, 1e-4, 2)
 

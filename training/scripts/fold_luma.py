@@ -1,19 +1,27 @@
-"""RGB weights as a luma-input network, without training.
+"""Start weights of the fine-tune: the released RGB weights in the shapes of the luma network with half-resolution features.
 
-    python scripts/fold_luma.py <flownet.pkl> <out.pkl> [--rgb <recipe>] [--luma <recipe>]
+    python scripts/fold_luma.py <released flownet.pkl> <out.pkl> [--recipe <recipe>]
 
 The Encoder and the student blocks of a luma network see one plane instead of three per picture (`arch.luma_input`). Every filter over a BGR
 triple becomes its sum over the triple: on gray pictures, where the three planes are equal, the network computes the same as before. Teacher block
-and time predictor read colour in both networks and are copied. The result has the released format (`train.py --init_weights`).
+and time predictor read colour in both networks and are copied. Convolutions that work on a coarser grid in the new network are computed from the
+old ones (`scripts/expand_checkpoint.py`). The result has the released format (`train.py --init_weights`).
 """
 
 import argparse
+import sys
+from pathlib import Path
 
 import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from model.factory import build_flownet
 from model.recipe import load_recipe
 from model.trainer import read_weights
+from scripts.expand_checkpoint import convert
+
+CONFIGS = Path(__file__).resolve().parents[1] / 'configs'
 
 
 def fold(weights, target):
@@ -38,14 +46,22 @@ def main():
     )
     p.add_argument('source')
     p.add_argument('out')
-    p.add_argument('--rgb', default='configs/recipe_v4.25.lite.toml')
-    p.add_argument('--luma', default='configs/recipe_v4.25.lite.luma_input.toml')
+    p.add_argument(
+        '--recipe',
+        default=CONFIGS / 'recipe_v4.25.lite.luma_input.bspline9.block4_luma_only.aux_weight1.toml',
+    )
     args = p.parse_args()
     weights = read_weights(args.source)
-    build_flownet(load_recipe(args.rgb)).load_state_dict(weights, strict=True)
-    luma = build_flownet(load_recipe(args.luma))
-    luma.load_state_dict(fold(weights, luma.state_dict()), strict=True)
-    torch.save({'module.' + k: v for k, v in luma.state_dict().items()}, args.out)
+    build_flownet(load_recipe(CONFIGS / 'recipe_v4.25.lite.toml')).load_state_dict(
+        weights, strict=True
+    )
+    luma = build_flownet(load_recipe(CONFIGS / 'recipe_v4.25.lite.luma_input.toml'))
+    net = build_flownet(load_recipe(args.recipe))
+    folded, _ = convert(
+        fold(weights, luma.state_dict()), {k: v.detach() for k, v in net.named_parameters()}
+    )
+    net.load_state_dict(folded, strict=True)
+    torch.save({'module.' + k: v for k, v in net.state_dict().items()}, args.out)
 
 
 if __name__ == '__main__':

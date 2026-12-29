@@ -1,9 +1,8 @@
-"""Shared helpers for the training-data conversion: env loading, JPEG writing, index writing."""
+"""Shared helpers for the training-data conversion: environment, JPEG writing, index writing."""
 
 import json
 import os
 import shutil
-import sys
 from pathlib import Path
 
 import cv2
@@ -14,25 +13,12 @@ except ImportError:  # pragma: no cover
     raise SystemExit("Python >= 3.11 required")
 
 cv2.setNumThreads(1)
-REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO))
-from model.envfile import read_env_file  # noqa: E402
-
 CONFIG_PATH = Path(__file__).with_name("config.toml")
 
 
-def load_env() -> None:
-    """Fill os.environ from <repo>/.env (shell `source` semantics) without overriding set variables."""
-    path = REPO / ".env"
-    if path.exists():
-        for k, v in read_env_file(path).items():
-            os.environ.setdefault(k, v)
-
-
 def need_env(name: str) -> Path:
-    load_env()
     if name not in os.environ:
-        raise SystemExit(f"{name} is not set (environment or {REPO / '.env'})")
+        raise SystemExit(f"{name} is not set")
     return Path(os.environ[name])
 
 

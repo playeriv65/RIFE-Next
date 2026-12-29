@@ -1,7 +1,7 @@
 """Convert the downloaded VFI datasets into the training layout read by the RIFE training code.
 
-Output: $RIFE_TRAIN_ROOT/<dataset>/<seq>/00000.jpg ... and <dataset>/index.jsonl (see docs/data.md).
-Usage: uv run python scripts/data/build.py [--only sportsslomo adobe240 ...] [--workers 24] [--limit N]
+Output: $RIFE_TRAIN_ROOT/<dataset>/<seq>/00000.jpg ... and <dataset>/index.jsonl.
+Usage: python scripts/data/build.py [--only sportsslomo adobe240 ...] [--workers 24] [--limit N]
 Re-running resumes: sequences that are already complete are kept, the index is rebuilt from all jobs.
 """
 
@@ -435,7 +435,7 @@ def build(
             shutil.rmtree(d)
     write_index(out, recs)
     commit = subprocess.run(
-        ["git", "-C", str(common.REPO), "rev-parse", "--short", "HEAD"],
+        ["git", "-C", str(Path(__file__).parent), "rev-parse", "--short", "HEAD"],
         check=False,
         capture_output=True,
         text=True,

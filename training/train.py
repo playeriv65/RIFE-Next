@@ -8,7 +8,6 @@ import random
 import re
 import shutil
 import subprocess
-import sys
 import time
 import tomllib
 
@@ -27,7 +26,6 @@ from model.recipe import (
     plan_length,
     scheduled_learning_rate,
 )
-from model.review import TrainingReview
 from model.train_loader import TrainingLoader
 from model.trainer import WEIGHTS_NAME, Trainer
 from model.trainer_fast import FastTrainer
@@ -270,32 +268,6 @@ def no_time_for_epoch(accelerator, epoch_seconds):
     return bool(accelerator.reduce(flag, 'sum').item() > 0)
 
 
-def launch_proxy(epoch, step, previous):
-    """Start scripts/proxy_eval.py on --proxy_gpu for the newest flownet.pkl without blocking
-    training; skipped while the previous proxy run is still going. Returns the running process."""
-    if previous is not None and previous.poll() is None:
-        print(f'proxy eval of epoch {epoch} skipped: previous run still going', flush=True)
-        return previous
-    out = os.path.join(args.log_dir, 'proxy', f'epoch_{epoch:03d}')
-    os.makedirs(out, exist_ok=True)
-    cmd = [
-        sys.executable,
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), 'scripts', 'proxy_eval.py'),
-        '--flownet',
-        os.path.join(args.log_dir, 'flownet.pkl'),
-        '--out',
-        out,
-        '--gpu',
-        str(args.proxy_gpu),
-        '--meta',
-        json.dumps({'epoch': epoch, 'step': step}),
-    ]
-    if args.proxy_numa is not None:
-        cmd += ['--numa', str(args.proxy_numa)]
-    with open(os.path.join(out, 'launcher.log'), 'w') as log:
-        return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-
-
 def to_batch(data, device):
     data_gpu, timestep, _ = data
     data_gpu = data_gpu.to(device, non_blocking=True) / 255.0
@@ -308,19 +280,19 @@ def validation_generator(seed, epoch, previous_interval, terminal):
     return torch.Generator().manual_seed(seed + epoch)
 
 
+def psnr(frame, gt):
+    return -10 * torch.log10(((frame - gt) ** 2).mean((1, 2, 3)))
+
+
 @torch.no_grad()
-def evaluate(trainer, val_data, lpips_fn, milo_fn, accelerator, step, epoch, writer):
+def evaluate(trainer, val_data, lpips_fn, accelerator, step, epoch, writer):
     """Held-out loss terms, PSNR and LPIPS(alex) of the EMA flow network, sharded over ranks. The scores of `--eval_blocks`
     are reported as `<metric>_block<i>`, those of the last block at `--eval_last_scales` as `<metric>_block<last>_scale<s>`."""
     start = time.time()
     names = None
     sums = None
-    from model.eval_review import render_review, write_review
-
     blocks = tuple(args.eval_blocks)
     coarse_scales = trainer.recipe['student_scale']['default'][:-1]
-    review_batches = []
-    review_metrics = getattr(args, 'review_metrics', hasattr(val_data, 'dataset'))
     for data in val_data:
         imgs, gt, timestep = to_batch(data, accelerator.device)
         out, losses = trainer.evaluation_output(imgs, gt, timestep)
@@ -335,44 +307,20 @@ def evaluate(trainer, val_data, lpips_fn, milo_fn, accelerator, step, epoch, wri
         if names is None:
             names = list(losses)
             sums = torch.zeros(
-                5 + len(names) + 3 * len(others), device=accelerator.device, dtype=torch.float64
+                4 + len(names) + 2 * len(others), device=accelerator.device, dtype=torch.float64
             )
-        b = gt.shape[0]
-        mse = ((pred - gt) ** 2).mean((1, 2, 3))
-        mse_tea = ((tea - gt) ** 2).mean((1, 2, 3))
+        sums[0] += gt.shape[0]
+        sums[1] += psnr(pred, gt).sum()
+        sums[2] += psnr(tea, gt).sum()
         # Frames are BGR; LPIPS expects RGB in [-1, 1].
-        lp = lpips_fn(pred.flip(1) * 2 - 1, gt.flip(1) * 2 - 1).flatten()
-        milo = milo_fn([pred, *others.values()], gt, per_sample=True)
-        psnr = -10 * torch.log10(mse)
-        block_scores = {last: torch.stack((psnr, lp, milo[0]), dim=1)}
-        sums[0] += b
-        sums[1] += psnr.sum()
-        sums[2] += (-10 * torch.log10(mse_tea)).sum()
-        sums[3] += lp.sum()
-        sums[4] += milo[0].double().sum()
+        sums[3] += lpips_fn(pred.flip(1) * 2 - 1, gt.flip(1) * 2 - 1).sum()
         for j, k in enumerate(names):
-            sums[5 + j] += losses[k].double() * b
-        for j, (name, frame) in enumerate(others.items()):
-            offset = 5 + len(names) + 3 * j
-            mse_stage = ((frame - gt) ** 2).mean((1, 2, 3))
-            psnr_stage = -10 * torch.log10(mse_stage)
-            lp_stage = lpips_fn(frame.flip(1) * 2 - 1, gt.flip(1) * 2 - 1).flatten()
-            sums[offset] += psnr_stage.sum()
-            sums[offset + 1] += lp_stage.sum()
-            sums[offset + 2] += milo[j + 1].double().sum()
-            if j < len(blocks):  # the review set compares blocks of one pass
-                block_scores[name] = torch.stack((psnr_stage, lp_stage, milo[j + 1]), dim=1)
-        if review_metrics:
-            packed = torch.stack(tuple(block_scores.values())).cpu()
-            review_batches.append(
-                (data[2].clone(), data[1].clone(), dict(zip(block_scores, packed, strict=True)))
-            )
+            sums[4 + j] += losses[k].double() * gt.shape[0]
+        for j, frame in enumerate(others.values()):
+            offset = 4 + len(names) + 2 * j
+            sums[offset] += psnr(frame, gt).sum()
+            sums[offset + 1] += lpips_fn(frame.flip(1) * 2 - 1, gt.flip(1) * 2 - 1).sum()
     sums = accelerator.reduce(sums, 'sum')
-    if review_metrics and torch.distributed.is_initialized():
-        gathered = [None] * accelerator.num_processes if accelerator.is_main_process else None
-        torch.distributed.gather_object(review_batches, gathered)
-    else:
-        gathered = [review_batches]
     if not accelerator.is_main_process:
         return
     n = sums[0].item()
@@ -383,29 +331,13 @@ def evaluate(trainer, val_data, lpips_fn, milo_fn, accelerator, step, epoch, wri
         'psnr': sums[1].item() / n,
         'psnr_teacher': sums[2].item() / n,
         'lpips_alex': sums[3].item() / n,
-        'milo': sums[4].item() / n,
     }
-    metrics.update({k: sums[5 + j].item() / n for j, k in enumerate(names)})
+    metrics.update({k: sums[4 + j].item() / n for j, k in enumerate(names)})
     for j, name in enumerate(others):
-        offset = 5 + len(names) + 3 * j
+        offset = 4 + len(names) + 2 * j
         metrics[f'psnr_{name}'] = sums[offset].item() / n
         metrics[f'lpips_alex_{name}'] = sums[offset + 1].item() / n
-        metrics[f'milo_{name}'] = sums[offset + 2].item() / n
     metrics['eval_time_s'] = time.time() - start
-    if review_metrics:
-        dataset = val_data.dataset
-        if isinstance(dataset, Subset):
-            dataset = dataset.dataset
-        manifest = write_review(
-            args.log_dir, epoch, step, dataset, (batch for rank in gathered for batch in rank)
-        )
-        publish_command = getattr(args, 'review_publish_command', None)
-        if publish_command or getattr(args, 'review_render', False):
-            from model.review import publish_in_background
-
-            root = render_review(args.log_dir, trainer, dataset, manifest)
-            if publish_command:
-                publish_in_background(root, publish_command)
     metrics['wall_time'] = time.time()
     print('eval ' + json.dumps(metrics), flush=True)
     with open(os.path.join(args.log_dir, 'eval.jsonl'), 'a') as f:
@@ -448,9 +380,6 @@ def train(trainer, accelerator, recipe):
     )
     import lpips
 
-    from model.milo import build_milo_metric
-
-    milo_fn = build_milo_metric(accelerator.device)
     lpips_fn = lpips.LPIPS(net='alex', verbose=False).to(accelerator.device).eval()
 
     if args.extend_from_epoch and (
@@ -509,27 +438,12 @@ def train(trainer, accelerator, recipe):
             )
         if args.init_weights:
             trainer.load_weights(args.init_weights)
-        evaluate(trainer, val_data, lpips_fn, milo_fn, accelerator, 0, 0, writer)
+        evaluate(trainer, val_data, lpips_fn, accelerator, 0, 0, writer)
         if args.keep_all_checkpoints:
             if main:
                 trainer.save_weights(args.log_dir)
                 archive_ema(0, 0)
             save_checkpoint(accelerator, state)
-    review = None
-    if main and args.review_fixture and args.review_interval:
-        review = TrainingReview(
-            args.log_dir, args.review_fixture, args.review_interval, args.review_publish_command
-        )
-        if loader_state is None:
-            review.snapshot(
-                trainer.ema_flownet,
-                accelerator.device,
-                recipe['student_scale']['default'],
-                state.epoch,
-                state.step,
-                state.epoch >= epochs,
-            )
-            review.publish()
     if state.epoch >= epochs:
         if main:
             print(f'training already complete ({epochs} epochs)', flush=True)
@@ -550,7 +464,6 @@ def train(trainer, accelerator, recipe):
     pause_file = os.path.join(args.log_dir, 'PAUSE')
     window_steps = 0
     longest_epoch = 0.0
-    proxy = None
     for epoch in range(state.epoch, epochs):
         # The newest checkpoint already holds this point, so stopping here loses nothing.
         if manual_stop(accelerator):
@@ -655,24 +568,12 @@ def train(trainer, accelerator, recipe):
             val_data.generator = validation_generator(
                 args.seed, epoch + 1, args.eval_rng_interval, epoch + 1 == epochs or stopping
             )
-            evaluate(trainer, val_data, lpips_fn, milo_fn, accelerator, step, epoch + 1, writer)
+            evaluate(trainer, val_data, lpips_fn, accelerator, step, epoch + 1, writer)
         if main:
             trainer.save_weights(args.log_dir)
             archive_ema(epoch + 1, step)
-            if args.proxy_gpu is not None:
-                proxy = launch_proxy(epoch + 1, step, proxy)
         state.epoch, state.step = epoch + 1, step
         save_checkpoint(accelerator, state)
-        if review:
-            review.snapshot(
-                trainer.ema_flownet,
-                accelerator.device,
-                recipe['student_scale']['default'],
-                state.epoch,
-                state.step,
-                state.epoch == epochs or stopping,
-            )
-            review.publish()
         pausing = pausing or pause_requested(accelerator, pause_file)
         finished = bool(args.stop_after_epoch) and state.epoch >= args.stop_after_epoch
         if stopping or pausing or finished:
@@ -688,8 +589,6 @@ def train(trainer, accelerator, recipe):
         window_start = step_end = time.time()
         data_wait = 0.0
         window_steps = 0
-    if proxy is not None:
-        proxy.wait()
 
 
 def parse_args():
@@ -757,22 +656,6 @@ def parse_args():
     )
     parser.add_argument('--keep_all_checkpoints', action='store_true')
     parser.add_argument('--num_workers', default=8, type=int)
-    parser.add_argument(
-        '--review_interval',
-        type=int,
-        default=5,
-        help='save aligned held-out frames at epoch zero, every N epochs and the final epoch; zero disables',
-    )
-    parser.add_argument(
-        '--review_fixture',
-        default=os.environ.get('RIFE_REVIEW_FIXTURE'),
-        help='frame-review fixture directory with manifest.json and lossless GT frames',
-    )
-    parser.add_argument(
-        '--review_publish_command',
-        default=os.environ.get('RIFE_REVIEW_PUBLISH_COMMAND'),
-        help='website importer receiving base64 tar on stdin (unset: local snapshots only)',
-    )
     parser.add_argument('--eval_interval', default=1, type=int, help='evaluate every N epochs')
     parser.add_argument(
         '--eval_rng_interval',
@@ -810,16 +693,6 @@ def parse_args():
         default=8,
         type=int,
         help='stop after this many consecutive steps skipped for a non-finite gradient',
-    )
-    parser.add_argument(
-        '--proxy_gpu',
-        default=None,
-        type=int,
-        help='GPU for the per-epoch proxy benchmark (scripts/proxy_eval.py, separate '
-        'process; needs VFI_BENCH_REPO and RIFE_WEIGHTS_ROOT); default: off',
-    )
-    parser.add_argument(
-        '--proxy_numa', default=None, type=int, help='NUMA node to bind the proxy run to'
     )
     parser.add_argument(
         '--extend_from_epoch',
@@ -861,8 +734,7 @@ def parse_args():
         choices=sorted(TRAINERS),
         default='fast',
         help='fast: fp16-weight VGG and tensor-core Gram (needs Turing or newer); standard: VGG under fp16 '
-        'autocast, fp32 Gram, public PyTorch APIs only, runs anywhere. Same objective, same checkpoints '
-        '(docs/train_speed.md).',
+        'autocast, fp32 Gram, public PyTorch APIs only, runs anywhere. Same objective, same checkpoints.',
     )
     parser.add_argument('--seed', default=1234, type=int)
     parser.add_argument(
@@ -913,8 +785,6 @@ def parse_args():
         args.eval_rng_interval is not None and args.eval_rng_interval <= 0
     ):
         parser.error('evaluation intervals must be positive')
-    if args.review_interval < 0:
-        parser.error('--review_interval must be nonnegative')
     if args.train_root is None:
         parser.error('--train_root or RIFE_TRAIN_ROOT is required')
     return args
