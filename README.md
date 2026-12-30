@@ -12,14 +12,14 @@ One new frame at 1080p: ms on three devices, and LPIPS, a measure of visible err
 
 | | lines seen | blocks run | Quadro RTX 6000 (2018) | Radeon 780M, laptop | OnePlus 15, phone | LPIPS |
 |---|---:|---:|---:|---:|---:|---:|
-| RIFE 4.25 lite | all | 5 | 2.60 | 14.2 | 17.3 | 0.0426 |
-| RIFE 4.25 lite enhanced `all/4` | all | 5 | 2.15 | 11.1 | 14.6 | 0.0395 (−7.4%) |
-| RIFE 4.25 lite enhanced `720/4`, the default | 720 | 5 | 1.41 | 6.2 | 8.3 | 0.0396 (−7.1%) |
-| RIFE 4.25 lite enhanced `720/3` | 720 | 4 | 1.02 | 3.9 | 6.0 | 0.0401 (−5.9%) |
-| RIFE 4.25 lite enhanced `480/3` | 480 | 4 | 0.85 | 2.9 | 4.6 | 0.0409 (−4.1%) |
-| RIFE 4.25 lite enhanced `360/3` | 360 | 4 | 0.73 | 2.6 | 3.8 | 0.0416 (−2.5%) |
+| RIFE 4.25 lite | all | 5 | 2.95 | 15.5 | 17.3 | 0.0426 |
+| RIFE 4.25 lite enhanced `all/4` | all | 5 | 2.21 | 11.1 | 14.6 | 0.0395 (−7.4%) |
+| RIFE 4.25 lite enhanced `720/4`, the default | 720 | 5 | 1.49 | 6.2 | 8.3 | 0.0396 (−7.1%) |
+| RIFE 4.25 lite enhanced `720/3` | 720 | 4 | 1.09 | 3.9 | 6.0 | 0.0401 (−5.9%) |
+| RIFE 4.25 lite enhanced `480/3` | 480 | 4 | 0.95 | 2.9 | 4.6 | 0.0409 (−4.1%) |
+| RIFE 4.25 lite enhanced `360/3` | 360 | 4 | 0.86 | 2.6 | 3.8 | 0.0416 (−2.5%) |
 
-All times were measured with [rife.cpp](https://github.com/playeriv65/rife.cpp), our C++ engine, which has this model built in ([details](https://github.com/playeriv65/rife.cpp/blob/main/docs/vulkan.md#one-new-frame-end-to-end-2026-12-28)). With PyTorch, RIFE 4.25 lite takes 16.6 ms on the same Quadro.
+All times were measured with [rife.cpp](https://github.com/playeriv65/rife.cpp), our C++ engine, which has this model built in ([details](https://github.com/playeriv65/rife.cpp/blob/main/docs/numbers.md)). With PyTorch, RIFE 4.25 lite takes 16.6 ms on the same Quadro.
 
 ## Levels
 

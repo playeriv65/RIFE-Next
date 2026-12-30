@@ -12,14 +12,14 @@
 
 | | 网络看的行数 | 计算的模块数 | Quadro RTX 6000（2018） | Radeon 780M，笔记本 | OnePlus 15，手机 | LPIPS |
 |---|---:|---:|---:|---:|---:|---:|
-| RIFE 4.25 lite | 全部 | 5 | 2.60 | 14.2 | 17.3 | 0.0426 |
-| RIFE 4.25 lite enhanced `all/4` | 全部 | 5 | 2.15 | 11.1 | 14.6 | 0.0395 (−7.4%) |
-| RIFE 4.25 lite enhanced `720/4`，默认 | 720 | 5 | 1.41 | 6.2 | 8.3 | 0.0396 (−7.1%) |
-| RIFE 4.25 lite enhanced `720/3` | 720 | 4 | 1.02 | 3.9 | 6.0 | 0.0401 (−5.9%) |
-| RIFE 4.25 lite enhanced `480/3` | 480 | 4 | 0.85 | 2.9 | 4.6 | 0.0409 (−4.1%) |
-| RIFE 4.25 lite enhanced `360/3` | 360 | 4 | 0.73 | 2.6 | 3.8 | 0.0416 (−2.5%) |
+| RIFE 4.25 lite | 全部 | 5 | 2.95 | 15.5 | 17.3 | 0.0426 |
+| RIFE 4.25 lite enhanced `all/4` | 全部 | 5 | 2.21 | 11.1 | 14.6 | 0.0395 (−7.4%) |
+| RIFE 4.25 lite enhanced `720/4`，默认 | 720 | 5 | 1.49 | 6.2 | 8.3 | 0.0396 (−7.1%) |
+| RIFE 4.25 lite enhanced `720/3` | 720 | 4 | 1.09 | 3.9 | 6.0 | 0.0401 (−5.9%) |
+| RIFE 4.25 lite enhanced `480/3` | 480 | 4 | 0.95 | 2.9 | 4.6 | 0.0409 (−4.1%) |
+| RIFE 4.25 lite enhanced `360/3` | 360 | 4 | 0.86 | 2.6 | 3.8 | 0.0416 (−2.5%) |
 
-时间全部用我们的 C++ 引擎 [rife.cpp](https://github.com/playeriv65/rife.cpp) 测得，它自带这个模型（[测量方法](https://github.com/playeriv65/rife.cpp/blob/main/docs/vulkan.md#one-new-frame-end-to-end-2026-12-28)）。同一张 Quadro 上，用 PyTorch 运行 RIFE 4.25 lite 要 16.6 ms。
+时间全部用我们的 C++ 引擎 [rife.cpp](https://github.com/playeriv65/rife.cpp) 测得，它自带这个模型（[测量方法](https://github.com/playeriv65/rife.cpp/blob/main/docs/numbers.md)）。同一张 Quadro 上，用 PyTorch 运行 RIFE 4.25 lite 要 16.6 ms。
 
 ## 档位
 
