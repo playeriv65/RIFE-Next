@@ -1,6 +1,6 @@
 """The `flownet.pkl` of a training run -> weights of rife.py, in fp32.
 
-python tools/from_training.py flownet.pkl weights/rife-4.25.lite-exits.safetensors
+python tools/from_training.py flownet.pkl weights/rife-4.25-lite-enhanced-20261223.safetensors
 
 The parts that only training uses (teacher, time predictor) stay behind, and the factor `beta` of the ResConvs is multiplied into filter and
 bias. Names are those of the model file of rife.cpp."""

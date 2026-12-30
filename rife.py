@@ -1,6 +1,6 @@
-"""RIFE 4.25 lite, fine-tuned, in one file: PyTorch alone is enough to run it.
+"""RIFE 4.25 lite enhanced in one file: PyTorch alone is enough to run it.
 
-    net = RIFE.load('weights/rife-4.25.lite-exits.safetensors')
+    net = RIFE.load('weights/rife-4.25-lite-enhanced-20261223.safetensors')
     middle = net(first, second, t=0.5, level='720/4')        # RGB, [1, 3, H, W], 0 to 1
 
 The network finds the motion from both pictures to the wanted moment and a blend weight; the result is sampled from the two pictures at their

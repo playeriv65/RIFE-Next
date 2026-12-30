@@ -4,7 +4,7 @@
 
 LPIPS and FloLPIPS measure visible errors of a new frame against the one that was filmed; lower is better. The columns of the levels give the difference to RIFE 4.25 lite in percent, with the standard error of the paired difference; − is better. Names of the levels: [README](../README.md#levels).
 
-RIFE 4.25 lite runs with its author's code and weights in PyTorch, fp32, with bilinear sampling, scale 1. RIFE-Next runs with [rife.py](../rife.py) and the weights of this repository, fp32. Same pairs, same measuring code, 2026-12-29.
+RIFE 4.25 lite runs with its author's code and weights in PyTorch, fp32, with bilinear sampling, scale 1. RIFE 4.25 lite enhanced (the columns of the levels) runs with [rife.py](../rife.py) and the weights of this repository, fp32. Same pairs, same measuring code, 2026-12-29.
 
 ## 1080p
 

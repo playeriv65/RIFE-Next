@@ -2,7 +2,7 @@
 
 [中文](README.zh.md)
 
-RIFE-Next is a faster and more flexible [RIFE](https://github.com/hzwer/Practical-RIFE) for real-time video frame interpolation. One set of weights runs at different costs: how large a picture the network sees and how many of its five blocks run is chosen at run time, so the same model serves phones, integrated graphics and desktop cards.
+A faster and more flexible [RIFE](https://github.com/hzwer/Practical-RIFE) for real-time video frame interpolation. The model here is **RIFE 4.25 lite enhanced**: the weights of RIFE 4.25 lite, fine-tuned. One set of weights runs at different costs: how large a picture the network sees and how many of its five blocks run is chosen at run time, so the same model serves phones, integrated graphics and desktop cards.
 
 ![A man walks along a canal, left as filmed with 24 frames per second, right with new frames at 60](docs/images/film.webp)
 
@@ -13,11 +13,11 @@ One new frame at 1080p: ms on three devices, and LPIPS, a measure of visible err
 | | lines seen | blocks run | Quadro RTX 6000 (2018) | Radeon 780M, laptop | OnePlus 15, phone | LPIPS |
 |---|---:|---:|---:|---:|---:|---:|
 | RIFE 4.25 lite | all | 5 | 2.60 | 14.2 | 17.3 | 0.0426 |
-| RIFE-Next `all/4` | all | 5 | 2.15 | 11.1 | 14.6 | 0.0395 (−7.4%) |
-| RIFE-Next `720/4`, the default | 720 | 5 | 1.41 | 6.2 | 8.3 | 0.0396 (−7.1%) |
-| RIFE-Next `720/3` | 720 | 4 | 1.02 | 3.9 | 6.0 | 0.0401 (−5.9%) |
-| RIFE-Next `480/3` | 480 | 4 | 0.85 | 2.9 | 4.6 | 0.0409 (−4.1%) |
-| RIFE-Next `360/3` | 360 | 4 | 0.73 | 2.6 | 3.8 | 0.0416 (−2.5%) |
+| RIFE 4.25 lite enhanced `all/4` | all | 5 | 2.15 | 11.1 | 14.6 | 0.0395 (−7.4%) |
+| RIFE 4.25 lite enhanced `720/4`, the default | 720 | 5 | 1.41 | 6.2 | 8.3 | 0.0396 (−7.1%) |
+| RIFE 4.25 lite enhanced `720/3` | 720 | 4 | 1.02 | 3.9 | 6.0 | 0.0401 (−5.9%) |
+| RIFE 4.25 lite enhanced `480/3` | 480 | 4 | 0.85 | 2.9 | 4.6 | 0.0409 (−4.1%) |
+| RIFE 4.25 lite enhanced `360/3` | 360 | 4 | 0.73 | 2.6 | 3.8 | 0.0416 (−2.5%) |
 
 All times were measured with [rife.cpp](https://github.com/playeriv65/rife.cpp), our C++ engine, which has this model built in ([details](https://github.com/playeriv65/rife.cpp/blob/main/docs/vulkan.md#one-new-frame-end-to-end-2026-12-28)). With PyTorch, RIFE 4.25 lite takes 16.6 ms on the same Quadro.
 
@@ -42,7 +42,7 @@ The weights are in the repository (22 MB), and [rife.py](rife.py) is the whole n
 ```python
 from rife import RIFE
 
-net = RIFE.load('weights/rife-4.25.lite-exits.safetensors', 'cuda')
+net = RIFE.load('weights/rife-4.25-lite-enhanced-20261223.safetensors', 'cuda')
 new = net(first, second, t=0.5, level='720/4')  # RGB, [1, 3, H, W], 0 to 1, any size
 ```
 
@@ -93,7 +93,7 @@ Write the result to a file and open that as the model. After a change of size th
 - Inputs: the first picture, the second ([1, H, W, 3], RGB, 0 to 1) and the time ([1, 1, 1, 1]). Output: [1, H, W, 3].
 - **Ask the GPU for 32-bit floats**: `setPrecisionLossAllowed(false)`, in the newer interface precision FP32. 16 bits cannot hold the places of the pixels, and the new frame gets visibly wrong.
 - Files ending in `-cpu` are for the processor and have one size. The others use `Resampler`, an operator that only LiteRT's GPU delegate has.
-- These files leave out the last correction of the motion (below), for which the delegate lacks two operators.
+- These files leave out the last correction of the optical flow (below), for which the delegate lacks two operators.
 
 Fewer lines at another size:
 
@@ -106,13 +106,13 @@ python tools/to_litert.py 1280x720 480/3 rife-1280x720-480-3.tflite
 
 - **It can stop after four blocks.** RIFE is trained for the picture after its last block. Here the pictures after the third and fourth block count as much in the perceptual loss, so stopping after four gives a good frame.
 - **The network sees brightness only.** The new frame has its colours from the original ones.
-- **Less work at full resolution.** Features have half the width and height of the picture. The last block reads only the two pictures in full, everything else at every second pixel, and returns the motion on a grid of 1/4.
+- **Less work at full resolution.** Features have half the width and height of the picture. The last block reads only the two pictures in full, everything else at every second pixel, and returns the optical flow on a grid of 1/4.
 - **Sharper sampling.** Pixels are read with a cubic B-spline. With bilinear sampling, as in RIFE, LPIPS is 38% higher ([measurement](https://github.com/playeriv65/rife.cpp/blob/main/docs/levels.md#what-each-part-of-the-engine-is-worth)).
-- **A last correction of the motion** on the full frames, by least squares, without weights. `refine=False` turns it off.
+- **A last correction of the optical flow** on the full frames, by least squares, without weights. `refine=False` turns it off.
 
 ## Training
 
-These first weights were trained for 10 epochs from those of RIFE 4.25 lite; a model trained longer follows. [training](training) has the code, with its history, and the commands. `flownet.pkl` in the release is these weights with the parts that only training uses, to train on from there.
+RIFE 4.25 lite enhanced was trained for 10 epochs from the weights of RIFE 4.25 lite; a model trained longer follows. [training](training) has the code, with its history, and the commands. `flownet.pkl` in the release is these weights with the parts that only training uses, to train on from there.
 
 ## Acknowledgements
 

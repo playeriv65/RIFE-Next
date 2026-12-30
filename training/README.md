@@ -1,6 +1,6 @@
 # Training
 
-The code that made `rife-4.25.lite-exits`, with its history: it began as the training code of [ECCV2022-RIFE](https://github.com/hzwer/ECCV2022-RIFE), then took over network and losses of the training code
+The code that made RIFE 4.25 lite enhanced, with its history: it began as the training code of [ECCV2022-RIFE](https://github.com/hzwer/ECCV2022-RIFE), then took over network and losses of the training code
 that the author published for RIFE 4.25 (linked in [Practical-RIFE](https://github.com/hzwer/Practical-RIFE), "Model training"), and was changed from there. The commits are those of a larger private repository, reduced to these files; messages sometimes name files that are not here.
 
 ```

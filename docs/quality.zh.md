@@ -4,7 +4,7 @@
 
 LPIPS 和 FloLPIPS 衡量补出的画面和实际拍到的画面之间看得见的误差，越低越好。各档位的列是和 RIFE 4.25 lite 相比的百分比，附配对差值的标准误差；− 表示更好。档位的写法见 [README](../README.zh.md#档位)。
 
-RIFE 4.25 lite 用作者的代码和权重，PyTorch，fp32，双线性采样，scale 1。RIFE-Next 用本仓库的 [rife.py](../rife.py) 和权重，fp32。帧对相同，测量代码相同，2026-12-29。
+RIFE 4.25 lite 用作者的代码和权重，PyTorch，fp32，双线性采样，scale 1。各档位是 RIFE 4.25 lite enhanced，用本仓库的 [rife.py](../rife.py) 和权重，fp32。帧对相同，测量代码相同，2026-12-29。
 
 ## 1080p
 

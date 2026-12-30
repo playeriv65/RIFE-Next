@@ -29,7 +29,7 @@ from resize_litert import network_size, resized
 
 import rife
 
-WEIGHTS = ROOT / 'weights' / 'rife-4.25.lite-exits.safetensors'
+WEIGHTS = ROOT / 'weights' / 'rife-4.25-lite-enhanced-20261223.safetensors'
 SIZES = (604, 350), (1000, 730), (333, 901)  # that a file of any size is made from: no round ones, where numbers coincide
 
 

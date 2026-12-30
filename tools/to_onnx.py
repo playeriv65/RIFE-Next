@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 
 from rife import RIFE
 
-WEIGHTS = ROOT / 'weights' / 'rife-4.25.lite-exits.safetensors'
+WEIGHTS = ROOT / 'weights' / 'rife-4.25-lite-enhanced-20261223.safetensors'
 
 
 class OneLevel(torch.nn.Module):

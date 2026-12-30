@@ -1,4 +1,4 @@
-# The run that made rife-4.25.lite-exits: 2 GPUs, 10 epochs of 11336 steps
+# The run that made RIFE 4.25 lite enhanced: 2 GPUs, 10 epochs of 11336 steps
 recipe = "configs/recipe_v4.25.lite.luma_input.bspline9.block4_luma_only.aux_weight1.toml"
 datasets = "vimeo_septuplet:1,atd12k:2,adobe240:2"
 val_datasets = "vimeo_triplet"
