@@ -112,7 +112,7 @@ python tools/to_litert.py 1280x720 480/3 rife-1280x720-480-3.tflite
 
 ## 训练
 
-RIFE 4.25 lite enhanced 从 RIFE 4.25 lite 的权重开始训练了 10 轮，训练更久的模型随后发布。[training](training) 里有代码、提交历史和命令，Release 里的 `flownet.pkl` 带有只在训练时用到的部分，可以接着训练。
+RIFE 4.25 lite enhanced 从 RIFE 4.25 lite 的权重开始训练了 10 轮。[training](training) 里有代码、提交历史和命令，Release 里的 `flownet.pkl` 带有只在训练时用到的部分，可以接着训练。
 
 ## 致谢
 

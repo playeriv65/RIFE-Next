@@ -112,7 +112,7 @@ python tools/to_litert.py 1280x720 480/3 rife-1280x720-480-3.tflite
 
 ## Training
 
-RIFE 4.25 lite enhanced was trained for 10 epochs from the weights of RIFE 4.25 lite; a model trained longer follows. [training](training) has the code, with its history, and the commands. `flownet.pkl` in the release is these weights with the parts that only training uses, to train on from there.
+RIFE 4.25 lite enhanced was trained for 10 epochs from the weights of RIFE 4.25 lite. [training](training) has the code, with its history, and the commands. `flownet.pkl` in the release is these weights with the parts that only training uses, to train on from there.
 
 ## Acknowledgements
 
